@@ -1,7 +1,7 @@
-﻿<Window x:Class="TornexVPN.Desktop.Dialogs.PromptWindow"
+<Window x:Class="TornexVPN.Desktop.Dialogs.PromptWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Tornex VPN" Width="560" Height="340" WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip" Background="{StaticResource BgBrush}" Foreground="{StaticResource TextBrush}">
+        Title="Tornex" Width="560" Height="340" WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip">
   <Grid Margin="22">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <TextBlock x:Name="PromptTitle" Text="Импорт профиля" FontSize="20" FontWeight="SemiBold" />

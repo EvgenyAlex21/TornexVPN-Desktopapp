@@ -1,4 +1,3 @@
-﻿using System.Net.Http;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -25,13 +24,13 @@ public sealed class SubscriptionService
         {
             token.ThrowIfCancellationRequested();
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
-            request.Headers.UserAgent.ParseAdd("TornexVPN-Windows/2.1.0");
+            request.Headers.UserAgent.ParseAdd("TornexVPN-Windows/1.0");
             using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
             if (IsRedirect(response.StatusCode))
             {
                 if (redirect >= MaxRedirects) throw new InvalidOperationException("Превышено допустимое число перенаправлений подписки.");
                 var location = response.Headers.Location ?? throw new InvalidDataException("Сервер вернул перенаправление без Location.");
-                var next = location.IsAbsoluteUri ? location : new Uri(current, location.OriginalString);
+                var next = location.IsAbsoluteUri ? location : new Uri(current, location);
                 if (next.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(next.UserInfo))
                     throw new InvalidOperationException("Перенаправление подписки на HTTP или URL с учётными данными заблокировано.");
                 current = next;

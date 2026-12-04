@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json.Nodes;
 using TornexVPN.Desktop.Data;
 
@@ -102,34 +102,8 @@ public static class ProfileParser
     {
         var containsXrayOutbound = obj["outbounds"] is JsonArray xrayItems &&
             xrayItems.OfType<JsonObject>().Any(item => item.ContainsKey("protocol") && !item.ContainsKey("type"));
-        if (containsXrayOutbound)
-        {
-            if (XrayCoreConfigBuilder.RequiresXrayJsonConfig(obj))
-            {
-                var nativeOutbound = obj["outbounds"]!.AsArray().OfType<JsonObject>()
-                    .FirstOrDefault(item => item["protocol"] is not null && item["protocol"]?.ToString() is not ("freedom" or "blackhole" or "dns" or "loopback"));
-                var settings = nativeOutbound?["settings"] as JsonObject;
-                var vnext = settings?["vnext"]?[0] as JsonObject;
-                var server = vnext?["address"]?.ToString() ?? settings?["servers"]?[0]?["address"]?.ToString() ?? string.Empty;
-                var portText = vnext?["port"]?.ToString() ?? settings?["servers"]?[0]?["port"]?.ToString();
-                var xrayJsonName = S(obj, "remarks");
-                if (xrayJsonName.Length == 0) xrayJsonName = S(obj, "name");
-                if (xrayJsonName.Length == 0) xrayJsonName = "Xray JSON";
-                var xrayJsonPort = int.TryParse(portText, out var parsedXrayPort) ? parsedXrayPort : 0;
-                return new NodeProfile { Name = xrayJsonName, Protocol = "Xray JSON", Host = server, Port = xrayJsonPort, RawConfig = obj.ToJsonString() };
-            }
-            var converted = XrayJsonConfigConverter.Convert(obj);
-            var convertedOutbound = converted["outbounds"]?.AsArray().OfType<JsonObject>()
-                .FirstOrDefault(item => S(item, "type") is not ("direct" or "block"));
-            if (convertedOutbound is null) throw new FormatException("После конвертации Xray не найден VPN-outbound.");
-            var xrayHost = S(convertedOutbound, "server");
-            var xrayPort = Int(convertedOutbound, "server_port");
-            var xrayName = S(obj, "remarks");
-            if (xrayName.Length == 0) xrayName = S(obj, "name");
-            if (xrayName.Length == 0) xrayName = S(convertedOutbound, "tag");
-            if (xrayName.Length == 0) xrayName = "Xray JSON";
-            return new NodeProfile { Name = xrayName, Protocol = "JSON", Host = xrayHost, Port = xrayPort, RawConfig = converted.ToJsonString() };
-        }
+        if ((obj.ContainsKey("protocol") && !obj.ContainsKey("type")) || containsXrayOutbound)
+            throw new FormatException("Xray JSON в этой Windows-версии пока не конвертируется. Импортируйте ссылку профиля или sing-box JSON.");
         var outbound = obj["outbounds"] is JsonArray outbounds
             ? outbounds.OfType<JsonObject>().FirstOrDefault(o => !new[] { "direct", "block", "dns", "selector", "urltest" }.Contains(S(o, "type")))
                 ?? outbounds.OfType<JsonObject>().FirstOrDefault(o => S(o, "type") is "selector" or "urltest")

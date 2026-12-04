@@ -267,6 +267,52 @@ internal static class Nx
         Child = Label(text, 10, color, FontWeight.SemiBold, 0.4)
     };
 
+
+    /// <summary>Android-подобный selectable chip для фильтров и вкладок.</summary>
+    public static Border Chip(string text, bool selected, Action onClick, Color? accent = null)
+    {
+        var tint = accent ?? Violet;
+        var label = Label(text, 12, selected ? Text : Muted, selected ? FontWeight.SemiBold : FontWeight.Medium);
+        label.HorizontalAlignment = HorizontalAlignment.Center;
+        label.VerticalAlignment = VerticalAlignment.Center;
+        var chip = new Border
+        {
+            CornerRadius = new CornerRadius(22),
+            Background = B(selected ? SurfaceHigh : Surface),
+            BorderBrush = B(selected ? A(tint, 0.56) : Line),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(15, 9),
+            Child = label,
+            MinHeight = 38
+        };
+        MakeClickable(chip, onClick);
+        return chip;
+    }
+
+    /// <summary>Короткий fade + slide, используемый при смене экранов и открытии диалогов.</summary>
+    public static void AnimateIn(Control control, int durationMs = 220, double offsetY = 10)
+    {
+        control.Opacity = 0;
+        control.RenderTransformOrigin = new RelativePoint(0.5, 0.5, RelativeUnit.Relative);
+        control.RenderTransform = new TranslateTransform(0, offsetY);
+        var started = DateTime.UtcNow;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+        timer.Tick += (_, _) =>
+        {
+            var progress = Math.Clamp((DateTime.UtcNow - started).TotalMilliseconds / Math.Max(1, durationMs), 0, 1);
+            var eased = 1 - Math.Pow(1 - progress, 3);
+            control.Opacity = eased;
+            control.RenderTransform = new TranslateTransform(0, offsetY * (1 - eased));
+            if (progress >= 1)
+            {
+                timer.Stop();
+                control.Opacity = 1;
+                control.RenderTransform = new TranslateTransform(0, 0);
+            }
+        };
+        timer.Start();
+    }
+
     // ── NxScreenTitle / NxSectionLabel ─────────────────────────────────────────────────────
     public static Control ScreenTitle(string title, string? subtitle = null)
     {
@@ -631,15 +677,57 @@ internal sealed class NxSwitch : Control
     private bool _checked;
     private bool _pointerArmed;
     private readonly bool _enabled;
+    private double _visualValue;
+    private double _targetValue;
+    private readonly DispatcherTimer _transition = new() { Interval = TimeSpan.FromMilliseconds(16) };
     public event Action<bool>? Changed;
 
     public NxSwitch(bool value, bool enabled)
     {
         _checked = value; _enabled = enabled;
+        _visualValue = _targetValue = value ? 1 : 0;
         Width = 52; Height = 32;
         Cursor = new Cursor(enabled ? StandardCursorType.Hand : StandardCursorType.Arrow);
         Opacity = enabled ? 1 : 0.5;
         Focusable = enabled;
+        _transition.Tick += (_, _) =>
+        {
+            _visualValue += (_targetValue - _visualValue) * 0.27;
+            if (Math.Abs(_targetValue - _visualValue) < 0.008)
+            {
+                _visualValue = _targetValue;
+                _transition.Stop();
+            }
+            InvalidateVisual();
+        };
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        if (Math.Abs(_targetValue - _visualValue) > 0.008) _transition.Start();
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        _transition.Stop();
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void AnimateState()
+    {
+        _targetValue = _checked ? 1 : 0;
+        _transition.Start();
+    }
+
+    private static Color Mix(Color from, Color to, double amount)
+    {
+        var t = Math.Clamp(amount, 0, 1);
+        return Color.FromArgb(
+            (byte)Math.Round(from.A + (to.A - from.A) * t),
+            (byte)Math.Round(from.R + (to.R - from.R) * t),
+            (byte)Math.Round(from.G + (to.G - from.G) * t),
+            (byte)Math.Round(from.B + (to.B - from.B) * t));
     }
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
@@ -659,6 +747,7 @@ internal sealed class NxSwitch : Control
         e.Pointer.Capture(null);
         if (!_enabled || !activate) return;
         _checked = !_checked;
+        AnimateState();
         InvalidateVisual();
         Changed?.Invoke(_checked);
         e.Handled = true;
@@ -669,6 +758,7 @@ internal sealed class NxSwitch : Control
         base.OnKeyDown(e);
         if (!_enabled || (e.Key != Key.Enter && e.Key != Key.Space)) return;
         _checked = !_checked;
+        AnimateState();
         InvalidateVisual();
         Changed?.Invoke(_checked);
         e.Handled = true;
@@ -677,12 +767,12 @@ internal sealed class NxSwitch : Control
     public override void Render(DrawingContext context)
     {
         var track = new Rect(0, 0, 52, 32);
-        var fill = _checked ? Nx.Violet : Nx.SurfaceHigh;
-        var pen = _checked ? null : new Pen(Nx.B(Nx.Line), 2);
+        var fill = Mix(Nx.SurfaceHigh, Nx.Violet, _visualValue);
+        var pen = _visualValue > 0.98 ? null : new Pen(Nx.B(Nx.Line), 2);
         context.DrawRectangle(Nx.B(fill), pen, track, 16, 16);
-        var thumbColor = _checked ? Colors.White : Nx.Muted;
-        var radius = _checked ? 12.0 : 8.0;
-        var cx = _checked ? 52 - 16 : 16;
+        var thumbColor = Mix(Nx.Muted, Colors.White, _visualValue);
+        var radius = 8.0 + 4.0 * _visualValue;
+        var cx = 16.0 + 20.0 * _visualValue;
         context.DrawEllipse(Nx.B(thumbColor), null, new Point(cx, 16), radius, radius);
     }
 }
