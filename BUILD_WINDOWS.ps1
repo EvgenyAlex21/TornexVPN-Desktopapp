@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $project = Join-Path $PSScriptRoot 'src\TornexVPN.Desktop\TornexVPN.Desktop.csproj'
 $publish = Join-Path $PSScriptRoot 'publish\win-x64'
 
