@@ -1,4 +1,4 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Shapes;
@@ -22,6 +22,15 @@ internal static class Nx
     public static readonly Color NavSurface = Color.Parse("#F2141622");
 
     public static event Action? PaletteChanged;
+
+    /// <summary>Масштаб шрифта, зеркалирующий Android uiFontScale.</summary>
+    public static double FontScale { get; private set; } = 1.0;
+
+    public static double ScaleFont(double size) => Math.Round(size * FontScale, 2);
+
+    public static void ApplyFontScale(double scale) => FontScale = double.IsFinite(scale)
+        ? Math.Clamp(scale, 0.85, 1.30)
+        : 1.0;
 
     static Nx() => ApplyPalette(dark: true, themeMode: "dark");
 
@@ -108,7 +117,7 @@ internal static class Nx
         var tb = new TextBlock
         {
             Text = text,
-            FontSize = size,
+            FontSize = ScaleFont(size),
             Foreground = B(color),
             FontWeight = weight ?? FontWeight.Normal,
             LetterSpacing = letterSpacing,
@@ -157,6 +166,11 @@ internal static class Nx
     // ── Интерактивность (курсор «рука» + hover) ────────────────────────────────────────────
     private static void MakeClickable(Border target, Action onClick, Func<bool>? enabled = null)
     {
+        // A Border is not a ButtonBase: relying on InitialPressMouseButton in PointerReleased
+        // loses clicks on some Windows/Avalonia pointer paths. Capture the pointer on press and
+        // pair the release with that press; this also makes touch/pen input deterministic.
+        var armed = false;
+        target.Focusable = true;
         target.Cursor = new Cursor(StandardCursorType.Hand);
         target.Background ??= Brushes.Transparent;
         target.PointerEntered += (_, _) =>
@@ -164,19 +178,52 @@ internal static class Nx
             if (enabled != null && !enabled()) return;
             target.Opacity = 0.92;
         };
-        target.PointerExited += (_, _) => target.Opacity = 1;
+        target.PointerExited += (_, _) => { if (!armed) target.Opacity = 1; };
         target.PointerPressed += (_, e) =>
         {
             if (enabled != null && !enabled()) return;
-            if (e.GetCurrentPoint(target).Properties.IsLeftButtonPressed) target.Opacity = 0.8;
+            if (!e.GetCurrentPoint(target).Properties.IsLeftButtonPressed) return;
+            armed = true;
+            e.Pointer.Capture(target);
+            target.Opacity = 0.8;
+            e.Handled = true;
         };
         target.PointerReleased += (_, e) =>
         {
+            var shouldClick = armed && new Rect(target.Bounds.Size).Contains(e.GetPosition(target));
+            armed = false;
+            e.Pointer.Capture(null);
             target.Opacity = 1;
-            if (enabled != null && !enabled()) return;
-            var p = e.GetPosition(target);
-            if (e.InitialPressMouseButton == MouseButton.Left && new Rect(target.Bounds.Size).Contains(p)) onClick();
+            if (shouldClick && (enabled == null || enabled())) onClick();
+            if (shouldClick) e.Handled = true;
         };
+        target.KeyDown += (_, e) =>
+        {
+            if ((e.Key == Key.Enter || e.Key == Key.Space) && (enabled == null || enabled()))
+            {
+                onClick();
+                e.Handled = true;
+            }
+        };
+    }
+
+    private static Button NavButton(Control content, Action onClick)
+    {
+        var button = new Button
+        {
+            Content = content,
+            Background = Brushes.Transparent,
+            BorderBrush = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Stretch,
+            Cursor = new Cursor(StandardCursorType.Hand),
+            Focusable = true
+        };
+        button.Click += (_, _) => onClick();
+        return button;
     }
 
     // ── NxCard ─────────────────────────────────────────────────────────────────────────────
@@ -248,14 +295,22 @@ internal static class Nx
         var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Spacing = 8 };
         if (loading) row.Children.Add(new Spinner(18, tint));
         else if (icon != null) row.Children.Add(Icon(icon, tint, 18));
-        row.Children.Add(Label(text, 14, tint, FontWeight.Bold));
+        var label = Label(text, 14, tint, FontWeight.Bold, wrap: true, maxLines: 2);
+        label.HorizontalAlignment = HorizontalAlignment.Center;
+        label.TextAlignment = TextAlignment.Center;
+        row.Children.Add(label);
+        // Симметричные боковые колонки удерживают группу иконка+текст ровно по центру,
+        // даже если ширина кнопки меняется на адаптивном макете.
+        var centered = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,*"), HorizontalAlignment = HorizontalAlignment.Stretch };
+        Grid.SetColumn(row, 1);
+        centered.Children.Add(row);
         var b = new Border
         {
             Height = 50,
             CornerRadius = new CornerRadius(16),
             Padding = new Thickness(18, 0),
             Background = enabled ? Brand() : B(SurfaceHigh),
-            Child = row
+            Child = centered
         };
         if (enabled) MakeClickable(b, onClick);
         return b;
@@ -268,7 +323,13 @@ internal static class Nx
         var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Spacing = 8 };
         if (loading) row.Children.Add(new Spinner(17, tint));
         else if (icon != null) row.Children.Add(Icon(icon, tint, 18));
-        row.Children.Add(Label(text, 13, tint, FontWeight.SemiBold));
+        var label = Label(text, 13, tint, FontWeight.SemiBold, wrap: true, maxLines: 2);
+        label.HorizontalAlignment = HorizontalAlignment.Center;
+        label.TextAlignment = TextAlignment.Center;
+        row.Children.Add(label);
+        var centered = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,*"), HorizontalAlignment = HorizontalAlignment.Stretch };
+        Grid.SetColumn(row, 1);
+        centered.Children.Add(row);
         var b = new Border
         {
             Height = 48,
@@ -277,7 +338,7 @@ internal static class Nx
             Background = B(enabled ? Surface : A(Surface, 0.6)),
             BorderBrush = B(enabled ? Line : A(Line, 0.5)),
             BorderThickness = new Thickness(1),
-            Child = row
+            Child = centered
         };
         if (enabled) MakeClickable(b, onClick);
         return b;
@@ -335,7 +396,7 @@ internal static class Nx
                     Child = new TextBlock
                     {
                         Text = options[index],
-                        FontSize = options.Count >= 3 ? 11 : 12,
+                        FontSize = ScaleFont(options.Count >= 3 ? 11 : 12),
                         FontWeight = selected ? FontWeight.Bold : FontWeight.Medium,
                         Foreground = B(selected ? Text : Muted),
                         TextAlignment = TextAlignment.Center,
@@ -369,7 +430,7 @@ internal static class Nx
         {
             Text = value,
             PlaceholderText = placeholder,
-            FontSize = 14,
+            FontSize = ScaleFont(14),
             Foreground = B(Text),
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
@@ -423,8 +484,8 @@ internal static class Nx
                 Padding = new Thickness(2, 9),
                 Child = content
             };
-            MakeClickable(cell, () => onSelect(index));
-            column.Children.Add(cell);
+            // Use Button.Click for navigation instead of a hand-wired Border PointerReleased.
+            column.Children.Add(NavButton(cell, () => onSelect(index)));
         }
         return new Border
         {
@@ -471,9 +532,9 @@ internal static class Nx
                 Padding = new Thickness(2, 8),
                 Child = content
             };
-            MakeClickable(cell, () => onSelect(index));
-            Grid.SetColumn(cell, i);
-            grid.Children.Add(cell);
+            var navButton = NavButton(cell, () => onSelect(index));
+            Grid.SetColumn(navButton, i);
+            grid.Children.Add(navButton);
         }
         return new Border
         {
@@ -511,7 +572,7 @@ internal static class Nx
             Child = new TextBlock
             {
                 Text = code.ToUpperInvariant(),
-                FontSize = 11,
+                FontSize = ScaleFont(11),
                 FontWeight = FontWeight.Bold,
                 Foreground = B(color),
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -568,6 +629,7 @@ internal sealed class Spinner : Control
 internal sealed class NxSwitch : Control
 {
     private bool _checked;
+    private bool _pointerArmed;
     private readonly bool _enabled;
     public event Action<bool>? Changed;
 
@@ -580,13 +642,36 @@ internal sealed class NxSwitch : Control
         Focusable = enabled;
     }
 
+    protected override void OnPointerPressed(PointerPressedEventArgs e)
+    {
+        base.OnPointerPressed(e);
+        if (!_enabled || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        _pointerArmed = true;
+        e.Pointer.Capture(this);
+        e.Handled = true;
+    }
+
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         base.OnPointerReleased(e);
-        if (!_enabled || e.InitialPressMouseButton != MouseButton.Left) return;
+        var activate = _pointerArmed && new Rect(Bounds.Size).Contains(e.GetPosition(this));
+        _pointerArmed = false;
+        e.Pointer.Capture(null);
+        if (!_enabled || !activate) return;
         _checked = !_checked;
         InvalidateVisual();
         Changed?.Invoke(_checked);
+        e.Handled = true;
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (!_enabled || (e.Key != Key.Enter && e.Key != Key.Space)) return;
+        _checked = !_checked;
+        InvalidateVisual();
+        Changed?.Invoke(_checked);
+        e.Handled = true;
     }
 
     public override void Render(DrawingContext context)

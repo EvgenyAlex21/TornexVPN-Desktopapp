@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using Microsoft.Win32;
 
 namespace TornexVPN.Desktop.Core;
@@ -12,6 +13,7 @@ namespace TornexVPN.Desktop.Core;
 /// </summary>
 public sealed record WindowsProcessEntry(string DisplayName, string ExecutableName, string ExecutablePath, string Group);
 
+[SupportedOSPlatform("windows")]
 public static class WindowsProcessCatalog
 {
     public static IReadOnlyList<WindowsProcessEntry> Enumerate()
