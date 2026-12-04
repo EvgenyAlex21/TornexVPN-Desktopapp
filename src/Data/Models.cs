@@ -75,6 +75,36 @@ public sealed class SubscriptionProfile
     public long? DownloadBytes { get; set; }
     public long? TotalBytes { get; set; }
     public DateTimeOffset? ExpiresAt { get; set; }
+
+    [JsonIgnore]
+    public string UsageDisplay
+    {
+        get
+        {
+            if (TotalBytes is not > 0) return "Не указано";
+            var uploaded = Math.Max(0, UploadBytes ?? 0);
+            var downloaded = Math.Max(0, DownloadBytes ?? 0);
+            var used = uploaded > long.MaxValue - downloaded ? long.MaxValue : uploaded + downloaded;
+            var percent = Math.Clamp((double)used / TotalBytes.Value * 100d, 0d, 999d);
+            return $"{FormatBytes(used)} / {FormatBytes(TotalBytes.Value)} ({percent:0}%)";
+        }
+    }
+
+    [JsonIgnore]
+    public string ExpiryDisplay => ExpiresAt is null
+        ? "Не указано"
+        : ExpiresAt.Value <= DateTimeOffset.Now
+            ? $"Истекла {ExpiresAt.Value.ToLocalTime():dd.MM.yyyy}"
+            : ExpiresAt.Value.ToLocalTime().ToString("dd.MM.yyyy HH:mm");
+
+    private static string FormatBytes(long value)
+    {
+        string[] units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"];
+        double amount = Math.Max(0, value);
+        var unit = 0;
+        while (amount >= 1024 && unit < units.Length - 1) { amount /= 1024; unit++; }
+        return $"{amount:0.##} {units[unit]}";
+    }
 }
 
 public sealed class TrafficRouteRule
@@ -105,6 +135,11 @@ public sealed class AppSettings
     public int MixedProxyPort { get; set; } = 10808;
     public bool EnableSystemProxy { get; set; }
     public bool AutoReconnect { get; set; }
+    public bool MinimizeToTray { get; set; }
+    public bool LaunchAtLogin { get; set; }
+    public bool AutoUpdateSubscriptions { get; set; }
+    public int SubscriptionUpdateIntervalHours { get; set; } = 24;
+    public DateTimeOffset? LastAutomaticSubscriptionUpdateUtc { get; set; }
     public string LogLevel { get; set; } = "info";
 }
 
@@ -131,3 +166,5 @@ public static class AppPaths
         Directory.CreateDirectory(RuntimeDirectory);
     }
 }
+
+public sealed record ChecklistItem(string Title, string Description);

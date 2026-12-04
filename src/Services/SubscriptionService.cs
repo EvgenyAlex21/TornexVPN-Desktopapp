@@ -25,7 +25,7 @@ public sealed class SubscriptionService
         {
             token.ThrowIfCancellationRequested();
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
-            request.Headers.UserAgent.ParseAdd("TornexVPN-Windows/1.0");
+            request.Headers.UserAgent.ParseAdd("TornexVPN-Windows/1.4.0");
             using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
             if (IsRedirect(response.StatusCode))
             {
