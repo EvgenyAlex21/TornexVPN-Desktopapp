@@ -246,4 +246,14 @@ public static class XrayCoreConfigBuilder
         foreach (var key in keys) if (query.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)) return value;
         return string.Empty;
     }
+    private static int ParseInt(string value, int fallback, int minimum, int maximum)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return fallback;
+        if (!int.TryParse(value, out var parsed))
+            throw new FormatException($"Значение '{value}' должно быть целым числом.");
+        if (parsed < minimum || parsed > maximum)
+            throw new FormatException($"Значение {parsed} находится вне допустимого диапазона {minimum}–{maximum}.");
+        return parsed;
+    }
+
 }
