@@ -1,4 +1,4 @@
-using Avalonia;
+﻿using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
@@ -13,6 +13,7 @@ namespace TornexVPN.Desktop.UI;
 /// </summary>
 internal sealed class PowerButton : Control
 {
+    private bool _pointerArmed;
     private static readonly Geometry PowerIcon = Geometry.Parse(Nx.Icons.PowerSettingsNew);
 
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
@@ -79,11 +80,26 @@ internal sealed class PowerButton : Control
         Cursor = new Cursor(inside ? StandardCursorType.Hand : StandardCursorType.Arrow);
     }
 
+    protected override void OnPointerPressed(PointerPressedEventArgs e)
+    {
+        base.OnPointerPressed(e);
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        _pointerArmed = Distance(e.GetPosition(this), Center) <= InnerRadius;
+        if (_pointerArmed)
+        {
+            e.Pointer.Capture(this);
+            e.Handled = true;
+        }
+    }
+
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         base.OnPointerReleased(e);
-        if (e.InitialPressMouseButton != MouseButton.Left) return;
-        if (Distance(e.GetPosition(this), Center) <= InnerRadius) Clicked?.Invoke();
+        var activate = _pointerArmed && Distance(e.GetPosition(this), Center) <= InnerRadius;
+        _pointerArmed = false;
+        e.Pointer.Capture(null);
+        if (activate) Clicked?.Invoke();
+        if (activate) e.Handled = true;
     }
 
     private static double Distance(Point a, Point b) => Math.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y));

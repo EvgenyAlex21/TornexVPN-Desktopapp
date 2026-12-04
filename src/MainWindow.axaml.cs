@@ -83,6 +83,13 @@ public sealed partial class MainWindow : Window
         StartupLog.Write("MainWindow: зависимости и состояние назначены.");
 
         Title = "Tornex VPN";
+        try
+        {
+            var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "tornex.ico");
+            if (File.Exists(iconPath)) Icon = new WindowIcon(iconPath);
+            else StartupLog.Write($"Иконка окна не найдена: {iconPath}");
+        }
+        catch (Exception ex) { StartupLog.Write("Не удалось загрузить иконку окна", ex); }
         // Keep the constructor intentionally lightweight. The previous version built the
         // entire visual tree before the desktop lifetime could show the window. If any
         // control/resource initialization stalled, Windows displayed no window at all.
@@ -356,27 +363,41 @@ public sealed partial class MainWindow : Window
             _ => Nx.Violet
         };
         _contentHost.Background = Nx.AccentWash(accent);
-        if (page == "home")
+        try
         {
-            // В Android главный экран становится компактным в альбомной ориентации.
-            _homeCompact = !_portraitLayout;
-            _home = new NxHome(CreateHomeContext());
-            _contentHost.Child = _home.Build();
+            if (page == "home")
+            {
+                // В Android главный экран становится компактным в альбомной ориентации.
+                _homeCompact = !_portraitLayout;
+                _home = new NxHome(CreateHomeContext());
+                _contentHost.Child = _home.Build();
+            }
+            else
+            {
+                _home = null;
+                _pageHost.Children.Clear();
+                switch (page)
+                {
+                    case "servers": BuildServersPage(); break;
+                    case "store": BuildStorePage(); break;
+                    case "routes": BuildRoutesPage(); break;
+                    case "settings": BuildSettingsPage(); break;
+                    default: throw new ArgumentOutOfRangeException(nameof(page), page, "Неизвестный раздел интерфейса.");
+                }
+                _contentHost.Child = _legacyView;
+            }
+            StartupLog.Write($"Navigate: раздел '{page}' построен.");
         }
-        else
+        catch (Exception ex)
         {
+            StartupLog.Write($"Ошибка построения раздела '{page}'", ex);
             _home = null;
             _pageHost.Children.Clear();
-            switch (page)
-            {
-                case "servers": BuildServersPage(); break;
-                case "store": BuildStorePage(); break;
-                case "routes": BuildRoutesPage(); break;
-                case "settings": BuildSettingsPage(); break;
-            }
+            _pageHost.Children.Add(Nx.Label("Не удалось открыть раздел", 21, Nx.Red, FontWeight.Bold, wrap: true));
+            _pageHost.Children.Add(Nx.Label($"Раздел: {page}\n{ex.Message}", 13, Nx.Text, wrap: true));
+            _pageHost.Children.Add(ActionButton("Повторить", () => Navigate(page), true));
             _contentHost.Child = _legacyView;
         }
-        StartupLog.Write($"Navigate: раздел '{page}' построен.");
     }
 
     private HomeContext CreateHomeContext()
@@ -1967,7 +1988,36 @@ public sealed partial class MainWindow : Window
     private static Control ActionButton(string text, Action onClick, bool primary, bool compact = false)
     {
         var tint = primary ? Nx.OnBrand : Nx.Text;
-        var button = new Border
+        var button = new Button
+        {
+            Content = new TextBlock
+            {
+                Text = text,
+                FontSize = compact ? 11 : 13,
+                FontWeight = FontWeight.SemiBold,
+                Foreground = Nx.B(tint),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextAlignment = TextAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            },
+            Background = Brushes.Transparent,
+            BorderBrush = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            MinHeight = compact ? 38 : 50,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand),
+            Focusable = true
+        };
+        button.Click += (_, _) => onClick();
+        button.PointerEntered += (_, _) => button.Opacity = 0.88;
+        button.PointerExited += (_, _) => button.Opacity = 1;
+
+        return new Border
         {
             Height = compact ? 38 : 50,
             MinWidth = compact ? 42 : 96,
@@ -1977,26 +2027,9 @@ public sealed partial class MainWindow : Window
             Background = primary ? Nx.Brand() : Nx.B(Nx.SurfaceHigh),
             BorderBrush = Nx.B(primary ? Nx.A(Nx.Violet, 0.55) : Nx.Line),
             BorderThickness = new Thickness(1),
-            Child = new TextBlock
-            {
-                Text = text,
-                FontSize = compact ? 11 : 13,
-                FontWeight = FontWeight.SemiBold,
-                Foreground = Nx.B(tint),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis
-            }
+            ClipToBounds = true,
+            Child = button
         };
-        button.Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand);
-        button.PointerEntered += (_, _) => button.Opacity = 0.88;
-        button.PointerExited += (_, _) => button.Opacity = 1;
-        button.PointerReleased += (_, e) =>
-        {
-            if (e.InitialPressMouseButton == Avalonia.Input.MouseButton.Left &&
-                new Rect(button.Bounds.Size).Contains(e.GetPosition(button))) onClick();
-        };
-        return button;
     }
 
     private static Control ActionButton(string text, Func<Task> onClick, bool primary, bool compact = false)
