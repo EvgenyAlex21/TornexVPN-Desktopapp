@@ -1,4 +1,4 @@
-using Microsoft.Win32;
+﻿using Microsoft.Win32;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -8,6 +8,9 @@ using System.Windows;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
+using Forms = System.Windows.Forms;
+using Drawing = System.Drawing;
 using TornexVPN.Desktop.Core;
 using TornexVPN.Desktop.Data;
 using TornexVPN.Desktop.Dialogs;
@@ -31,6 +34,13 @@ public partial class MainWindow : Window
     private bool _allowClose;
     private bool _isClosing;
     private bool _isProbingEndpoints;
+    private bool _isAutoUpdatingSubscriptions;
+    private bool _forceExit;
+    private Forms.NotifyIcon? _trayIcon;
+    private Forms.ToolStripMenuItem? _trayConnectionItem;
+    private Drawing.Icon? _trayDrawingIcon;
+    private readonly DispatcherTimer _subscriptionUpdateTimer = new() { Interval = TimeSpan.FromMinutes(15) };
+    private CancellationTokenSource? _subscriptionUpdateCts;
     private NodeProfile? _activeNode;
     private CancellationTokenSource? _reconnectCts;
     private string _currentPage = "home";
@@ -38,6 +48,33 @@ public partial class MainWindow : Window
 
     public ICollectionView? NodesView => _nodesView;
     public ObservableCollection<SubscriptionProfile> Subscriptions => _subscriptions;
+
+    public IReadOnlyList<ChecklistItem> ImplementedItems { get; } =
+    [
+        new("Системный трей", "Сворачивание окна, восстановление из значка и меню управления VPN."),
+        new("Управление туннелем из трея", "Отключение VPN и безопасный выход с остановкой sing-box и восстановлением proxy."),
+        new("Автозапуск вместе с Windows", "Регистрация через Планировщик заданий с повышенными правами вместо UAC на каждом входе."),
+        new("Автообновление подписок", "Периодическое обновление подписок, пока приложение работает в окне или трее."),
+        new("Настраиваемый интервал", "Период 6, 12, 24 или 48 часов и сохранение времени последнего запуска."),
+        new("Информация о лимитах подписки", "Отображение использованного трафика, общего лимита и срока действия из subscription-userinfo."),
+        new("Экран готовности и чек-лист", "Отдельный раздел с процентом задач разработки и списком оставшихся возможностей."),
+        new("Совместимость настроек", "Новые параметры имеют значения по умолчанию и не требуют ручной миграции старого vault.")
+    ];
+
+    public IReadOnlyList<ChecklistItem> RemainingItems { get; } =
+    [
+        new("Удалённые rule-set", "Экран источников, безопасная загрузка .srs, проверка и обновление наборов правил."),
+        new("Отдельный Windows Kill Switch", "Независимые правила WFP/Firewall с безопасным восстановлением после аварии."),
+        new("Настоящий VPN RTT и url-test", "Проверка handshake/запроса через туннель и автоматический выбор узла по реальной задержке."),
+        new("Живая статистика трафика", "Скорость загрузки/отдачи и счётчики сессии из локального API sing-box."),
+        new("QR-коды", "Импорт и экспорт конфигураций через QR."),
+        new("Установщик и обновлятор", "Подписанный MSI/MSIX, проверка подписи обновлений и безопасное обновление клиента."),
+        new("Дополнительные форматы Xray", "Отдельная реализация XHTTP/splithttp и остальных неподдерживаемых схем с валидацией.")
+    ];
+
+    private const int ReleaseScopeTaskCount = 8; // Functional work items in the v1.4.0 milestone; QA is tracked separately.
+    public int ReleaseProgress => (int)Math.Round(Math.Min(ImplementedItems.Count, ReleaseScopeTaskCount) * 100d / ReleaseScopeTaskCount);
+    public string ReleaseProgressText => $"{ReleaseProgress}%";
 
     public MainWindow()
     {
@@ -71,8 +108,13 @@ public partial class MainWindow : Window
             UpdateServerCount();
             UpdateCoreStatus();
             _initialized = true;
-            AppendLog("Tornex VPN Windows запущен.");
+            AppendLog("Tornex VPN Windows 1.4.0 запущен.");
             AppendLog("Локальное хранилище защищено DPAPI для текущей учётной записи Windows.");
+            _subscriptionUpdateTimer.Tick += SubscriptionUpdateTimer_Tick;
+            ConfigureSubscriptionUpdateTimer();
+            ConfigureTrayIcon();
+            if (_snapshot.Settings.AutoUpdateSubscriptions)
+                Dispatcher.BeginInvoke(new Action(() => _ = CheckAutomaticSubscriptionUpdatesAsync()));
         }
         catch (Exception ex)
         {
@@ -98,15 +140,16 @@ public partial class MainWindow : Window
         SubscriptionsPage.Visibility = page == "subscriptions" ? Visibility.Visible : Visibility.Collapsed;
         RoutingPage.Visibility = page == "routing" ? Visibility.Visible : Visibility.Collapsed;
         SettingsPage.Visibility = page == "settings" ? Visibility.Visible : Visibility.Collapsed;
+        RoadmapPage.Visibility = page == "roadmap" ? Visibility.Visible : Visibility.Collapsed;
         LogsPage.Visibility = page == "logs" ? Visibility.Visible : Visibility.Collapsed;
         PageTitle.Text = title;
         PageSubtitle.Text = subtitle;
-        foreach (var button in new[] { NavHome, NavServers, NavSubs, NavRouting, NavSettings, NavLogs })
+        foreach (var button in new[] { NavHome, NavServers, NavSubs, NavRouting, NavSettings, NavRoadmap, NavLogs })
         {
             button.Background = new SolidColorBrush(Color.FromRgb(23, 34, 56));
             button.BorderBrush = (Brush)FindResource("BorderBrush2");
         }
-        var active = page switch { "home" => NavHome, "servers" => NavServers, "subscriptions" => NavSubs, "routing" => NavRouting, "settings" => NavSettings, _ => NavLogs };
+        var active = page switch { "home" => NavHome, "servers" => NavServers, "subscriptions" => NavSubs, "routing" => NavRouting, "settings" => NavSettings, "roadmap" => NavRoadmap, _ => NavLogs };
         active.Background = new SolidColorBrush(Color.FromRgb(28, 48, 72));
         active.BorderBrush = new SolidColorBrush(Color.FromRgb(45, 82, 103));
         if (page == "servers") UpdateServerCount();
@@ -117,6 +160,7 @@ public partial class MainWindow : Window
     private void NavSubs_Click(object sender, RoutedEventArgs e) => Navigate("subscriptions", "Подписки", "Управляйте источниками серверов и обновляйте их содержимое");
     private void NavRouting_Click(object sender, RoutedEventArgs e) => Navigate("routing", "Маршрутизация", "Системный TUN и опциональный прокси Windows");
     private void NavSettings_Click(object sender, RoutedEventArgs e) => Navigate("settings", "Настройки", "Параметры DNS, сетевого интерфейса и локального прокси");
+    private void NavRoadmap_Click(object sender, RoutedEventArgs e) => Navigate("roadmap", "Готовность", "Прогресс реализации функций и оставшийся план Tornex VPN");
     private void NavLogs_Click(object sender, RoutedEventArgs e) => Navigate("logs", "Журнал событий", "События интерфейса и диагностика sing-box");
 
     private async void InstallCore_Click(object sender, RoutedEventArgs e)
@@ -307,10 +351,11 @@ public partial class MainWindow : Window
         SaveSnapshot(); FooterStatus.Text = "Обновление подписок завершено.";
     }
 
-    private async Task RefreshSubscriptionAsync(SubscriptionProfile subscription)
+    private async Task RefreshSubscriptionAsync(SubscriptionProfile subscription, CancellationToken cancellationToken = default)
     {
         FooterStatus.Text = $"Загрузка {subscription.Name}…";
-        var fetched = await _subscriptionsService.FetchAsync(subscription.Url);
+        var fetched = await _subscriptionsService.FetchAsync(subscription.Url, cancellationToken);
+        if (!_subscriptions.Contains(subscription)) return;
         var selectedId = _selectedNode?.Id;
         var previouslySelected = _selectedNode;
         var previous = _nodes.Where(n => n.SubscriptionId == subscription.Id).ToList();
@@ -340,6 +385,7 @@ public partial class MainWindow : Window
             HomeNodesGrid.SelectedItem = _selectedNode;
         }
         RefreshNodeView(); UpdateServerCount();
+        SubscriptionsGrid.Items.Refresh();
     }
 
     private void RemoveSubscription_Click(object sender, RoutedEventArgs e)
@@ -606,6 +652,10 @@ public partial class MainWindow : Window
         ProxyPortBox.Text = s.MixedProxyPort.ToString(CultureInfo.InvariantCulture);
         SystemProxyCheck.IsChecked = s.EnableSystemProxy;
         AutoReconnectCheck.IsChecked = s.AutoReconnect;
+        MinimizeToTrayCheck.IsChecked = s.MinimizeToTray;
+        LaunchAtLoginCheck.IsChecked = s.LaunchAtLogin;
+        AutoUpdateSubscriptionsCheck.IsChecked = s.AutoUpdateSubscriptions;
+        SelectCombo(SubscriptionUpdateIntervalBox, Math.Clamp(s.SubscriptionUpdateIntervalHours, 6, 48).ToString(CultureInfo.InvariantCulture));
         BypassLanCheck.IsChecked = s.BypassLan;
         DirectDomainsBox.Text = string.Join(Environment.NewLine, s.DirectDomains);
         ProxyDomainsBox.Text = string.Join(Environment.NewLine, s.ProxyDomains);
@@ -660,12 +710,18 @@ public partial class MainWindow : Window
             ProxyDomains = ParseDomainLines(ProxyDomainsBox.Text),
             BlockedDomains = ParseDomainLines(BlockedDomainsBox.Text),
             RouteRules = _snapshot.Settings.RouteRules ?? [],
-            AutoReconnect = AutoReconnectCheck.IsChecked == true, LogLevel = _snapshot.Settings.LogLevel,
+            AutoReconnect = AutoReconnectCheck.IsChecked == true,
+            MinimizeToTray = MinimizeToTrayCheck.IsChecked == true,
+            LaunchAtLogin = LaunchAtLoginCheck.IsChecked == true,
+            AutoUpdateSubscriptions = AutoUpdateSubscriptionsCheck.IsChecked == true,
+            SubscriptionUpdateIntervalHours = int.TryParse((SubscriptionUpdateIntervalBox.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag?.ToString(), out var refreshHours) && (refreshHours == 6 || refreshHours == 12 || refreshHours == 24 || refreshHours == 48) ? refreshHours : 24,
+            LastAutomaticSubscriptionUpdateUtc = _snapshot.Settings.LastAutomaticSubscriptionUpdateUtc,
+            LogLevel = _snapshot.Settings.LogLevel,
             TunIPv4 = _snapshot.Settings.TunIPv4, TunIPv6 = _snapshot.Settings.TunIPv6
         };
     }
 
-    private void SaveSettings_Click(object sender, RoutedEventArgs e)
+    private async void SaveSettings_Click(object sender, RoutedEventArgs e)
     {
         if (!int.TryParse(MtuBox.Text, out var mtu) || mtu is < 576 or > 9000)
         { MessageBox.Show(this, "MTU должен быть числом от 576 до 9000."); return; }
@@ -681,8 +737,23 @@ public partial class MainWindow : Window
             _ = RoutingPolicyCompiler.Compile(settings.RouteRules, "proxy");
             _snapshot.Settings = settings;
             SaveSnapshot();
+            try
+            {
+                await WindowsStartupService.SetEnabledAsync(settings.LaunchAtLogin);
+                AppendLog(settings.LaunchAtLogin ? "Автозапуск Tornex зарегистрирован в Планировщике заданий." : "Автозапуск Tornex отключён.");
+            }
+            catch (Exception startupError)
+            {
+                LaunchAtLoginCheck.IsChecked = false;
+                _snapshot.Settings.LaunchAtLogin = false;
+                SaveSnapshot();
+                throw new InvalidOperationException("Остальные настройки сохранены, но параметр автозапуска не применён: " + startupError.Message, startupError);
+            }
+            ConfigureTrayIcon();
+            ConfigureSubscriptionUpdateTimer();
+            if (settings.AutoUpdateSubscriptions) _ = CheckAutomaticSubscriptionUpdatesAsync();
             FooterStatus.Text = "Настройки сохранены.";
-            AppendLog("Параметры сети и правила маршрутизации сохранены. Новые параметры применяются при следующем запуске туннеля.");
+            AppendLog("Параметры сети, автозапуска, трея и расписания подписок сохранены. Изменения сетевой конфигурации применяются при следующем запуске туннеля.");
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "Некорректные правила маршрутизации", MessageBoxButton.OK, MessageBoxImage.Warning); }
     }
@@ -723,7 +794,7 @@ public partial class MainWindow : Window
         finally { if (encrypted is not null) CryptographicOperations.ZeroMemory(encrypted); }
     }
 
-    private void ImportBackup_Click(object sender, RoutedEventArgs e)
+    private async void ImportBackup_Click(object sender, RoutedEventArgs e)
     {
         if (_engine.IsRunning || _reconnectCts is not null)
         {
@@ -765,6 +836,20 @@ public partial class MainWindow : Window
             RefreshNodeView();
             UpdateServerCount();
             SaveSnapshot();
+            try
+            {
+                await WindowsStartupService.SetEnabledAsync(_snapshot.Settings.LaunchAtLogin);
+            }
+            catch (Exception startupError)
+            {
+                _snapshot.Settings.LaunchAtLogin = false;
+                LaunchAtLoginCheck.IsChecked = false;
+                SaveSnapshot();
+                AppendLog("Резервная копия восстановлена, но автозапуск не применён: " + startupError.Message);
+            }
+            ConfigureTrayIcon();
+            ConfigureSubscriptionUpdateTimer();
+            if (_snapshot.Settings.AutoUpdateSubscriptions) _ = CheckAutomaticSubscriptionUpdatesAsync();
             AppendLog("Резервная копия .nxb восстановлена.");
             MessageBox.Show(this, "Данные Tornex успешно восстановлены.", "Tornex VPN", MessageBoxButton.OK, MessageBoxImage.Information);
         }
@@ -781,6 +866,223 @@ public partial class MainWindow : Window
         if (!_initialized) return;
         _snapshot.Settings.EnableSystemProxy = SystemProxyCheck.IsChecked == true;
         _snapshot.Settings.AutoReconnect = AutoReconnectCheck.IsChecked == true;
+        _snapshot.Settings.MinimizeToTray = MinimizeToTrayCheck.IsChecked == true;
+        _snapshot.Settings.LaunchAtLogin = LaunchAtLoginCheck.IsChecked == true;
+        _snapshot.Settings.AutoUpdateSubscriptions = AutoUpdateSubscriptionsCheck.IsChecked == true;
+        if (int.TryParse((SubscriptionUpdateIntervalBox.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag?.ToString(), out var hours) && hours is 6 or 12 or 24 or 48)
+            _snapshot.Settings.SubscriptionUpdateIntervalHours = hours;
+    }
+
+    private void ConfigureSubscriptionUpdateTimer()
+    {
+        if (_snapshot.Settings.AutoUpdateSubscriptions)
+        {
+            if (!_subscriptionUpdateTimer.IsEnabled) _subscriptionUpdateTimer.Start();
+        }
+        else _subscriptionUpdateTimer.Stop();
+    }
+
+    private void SubscriptionUpdateTimer_Tick(object? sender, EventArgs e) => _ = CheckAutomaticSubscriptionUpdatesAsync();
+
+    private async Task CheckAutomaticSubscriptionUpdatesAsync()
+    {
+        if (!_initialized || _isClosing || _isAutoUpdatingSubscriptions || !_snapshot.Settings.AutoUpdateSubscriptions || _subscriptions.Count == 0) return;
+        var intervalHours = _snapshot.Settings.SubscriptionUpdateIntervalHours is 6 or 12 or 24 or 48
+            ? _snapshot.Settings.SubscriptionUpdateIntervalHours : 24;
+        var now = DateTimeOffset.UtcNow;
+        var last = _snapshot.Settings.LastAutomaticSubscriptionUpdateUtc;
+        if (last.HasValue && now - last.Value < TimeSpan.FromHours(intervalHours)) return;
+
+        _isAutoUpdatingSubscriptions = true;
+        var cancellation = new CancellationTokenSource();
+        _subscriptionUpdateCts = cancellation;
+        var updated = 0;
+        var failed = 0;
+        try
+        {
+            FooterStatus.Text = "Автоматическое обновление подписок…";
+            AppendLog($"Начато автоматическое обновление подписок (интервал {intervalHours} ч.).");
+            foreach (var subscription in _subscriptions.ToList())
+            {
+                if (_isClosing) break;
+                try
+                {
+                    await RefreshSubscriptionAsync(subscription, cancellation.Token);
+                    updated++;
+                    AppendLog($"Автоматически обновлена подписка {subscription.Name}: {subscription.NodeIds.Count} профилей.");
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { break; }
+                catch (Exception ex)
+                {
+                    failed++;
+                    AppendLog($"Автообновление {subscription.Name}: {ex.Message}");
+                }
+            }
+            if (cancellation.IsCancellationRequested || _isClosing) return;
+            _snapshot.Settings.LastAutomaticSubscriptionUpdateUtc = now;
+            SaveSnapshot();
+            FooterStatus.Text = $"Подписки обновлены: {updated}; ошибок: {failed}.";
+            AppendLog($"Автообновление подписок завершено: успешно {updated}, с ошибками {failed}.");
+        }
+        finally
+        {
+            if (ReferenceEquals(_subscriptionUpdateCts, cancellation)) _subscriptionUpdateCts = null;
+            cancellation.Dispose();
+            _isAutoUpdatingSubscriptions = false;
+        }
+    }
+
+    private void ConfigureTrayIcon()
+    {
+        if (!_snapshot.Settings.MinimizeToTray)
+        {
+            if (_trayIcon is not null) _trayIcon.Visible = false;
+            return;
+        }
+
+        try
+        {
+            if (_trayIcon is null)
+            {
+                var menu = new Forms.ContextMenuStrip();
+                var openItem = new Forms.ToolStripMenuItem("Открыть Tornex");
+                openItem.Click += (_, _) => Dispatcher.BeginInvoke(new Action(RestoreFromTray));
+                _trayConnectionItem = new Forms.ToolStripMenuItem("Отключить VPN");
+                _trayConnectionItem.Click += TrayDisconnect_Click;
+                var exitItem = new Forms.ToolStripMenuItem("Выход");
+                exitItem.Click += TrayExit_Click;
+                menu.Items.Add(openItem);
+                menu.Items.Add(_trayConnectionItem);
+                menu.Items.Add(new Forms.ToolStripSeparator());
+                menu.Items.Add(exitItem);
+
+                try
+                {
+                    var iconResource = Application.GetResourceStream(new Uri("pack://application:,,,/Assets/tornex.ico"));
+                    if (iconResource is not null)
+                    {
+                        using var stream = iconResource.Stream;
+                        using var loadedIcon = new Drawing.Icon(stream);
+                        _trayDrawingIcon = (Drawing.Icon)loadedIcon.Clone();
+                    }
+                }
+                catch (Exception iconError)
+                {
+                    AppendLog("Не удалось загрузить фирменный значок трея; используется системный значок: " + iconError.Message);
+                }
+
+                _trayIcon = new Forms.NotifyIcon
+                {
+                    Icon = _trayDrawingIcon ?? Drawing.SystemIcons.Application,
+                    Text = "Tornex VPN",
+                    ContextMenuStrip = menu,
+                    Visible = true
+                };
+                _trayIcon.MouseDoubleClick += (_, args) =>
+                {
+                    if (args.Button == Forms.MouseButtons.Left) Dispatcher.BeginInvoke(new Action(RestoreFromTray));
+                };
+            }
+            _trayIcon.Visible = true;
+            UpdateTrayMenu();
+        }
+        catch (Exception trayError)
+        {
+            AppendLog("Системный трей недоступен: " + trayError.Message);
+            if (_trayIcon is not null)
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.Dispose();
+                _trayIcon = null;
+            }
+            _trayDrawingIcon?.Dispose();
+            _trayDrawingIcon = null;
+        }
+    }
+
+    private void UpdateTrayMenu()
+    {
+        if (_trayConnectionItem is null) return;
+        _trayConnectionItem.Text = _engine.IsRunning ? "Отключить VPN" : "VPN не подключён";
+        _trayConnectionItem.Enabled = _engine.IsRunning;
+        if (_trayIcon is not null) _trayIcon.Text = _engine.IsRunning ? "Tornex VPN — подключено" : "Tornex VPN";
+    }
+
+    private void HideToTray()
+    {
+        if (!_snapshot.Settings.MinimizeToTray) return;
+        ConfigureTrayIcon();
+        // If Windows has no available notification area, keep the regular window/taskbar path usable.
+        if (_trayIcon is null || !_trayIcon.Visible) return;
+        Hide();
+        FooterStatus.Text = "Tornex продолжает работать в системном трее.";
+    }
+
+    private void RestoreFromTray()
+    {
+        Show();
+        WindowState = WindowState.Normal;
+        Activate();
+        Focus();
+    }
+
+    private void MainWindow_StateChanged(object? sender, EventArgs e)
+    {
+        if (WindowState == WindowState.Minimized && _snapshot.Settings.MinimizeToTray && _trayIcon?.Visible == true)
+            HideToTray();
+    }
+
+    private async void TrayDisconnect_Click(object? sender, EventArgs e)
+    {
+        if (!_engine.IsRunning) return;
+        try
+        {
+            await _engine.StopAsync();
+            _activeNode = null;
+            SafeRestoreSystemProxy();
+            UpdateConnectionUi(false, null);
+            FooterStatus.Text = "VPN отключён из системного трея.";
+            AppendLog("VPN отключён через меню системного трея.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog("Не удалось отключить VPN из трея: " + ex.Message);
+            MessageBox.Show(this, ex.Message, "Tornex VPN — отключение", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void TrayExit_Click(object? sender, EventArgs e)
+    {
+        _forceExit = true;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            RestoreFromTray();
+            Close();
+        }));
+    }
+
+    protected override void OnContentRendered(EventArgs e)
+    {
+        base.OnContentRendered(e);
+        if (Environment.GetCommandLineArgs().Any(arg => string.Equals(arg, "--startup", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (_snapshot.Settings.MinimizeToTray) HideToTray();
+            else WindowState = WindowState.Minimized;
+        }
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _subscriptionUpdateTimer.Stop();
+        if (_trayIcon is not null)
+        {
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+            _trayIcon = null;
+        }
+        _trayDrawingIcon?.Dispose();
+        _trayDrawingIcon = null;
+        base.OnClosed(e);
     }
 
     private void UpdateCoreStatus()
@@ -800,6 +1102,7 @@ public partial class MainWindow : Window
         {
             if (!running) SafeRestoreSystemProxy();
             UpdateConnectionUi(running, running ? _activeNode ?? _selectedNode : null);
+            UpdateTrayMenu();
             FooterStatus.Text = status;
             AppendLog(status);
             if (!running && status.StartsWith("Ядро завершилось", StringComparison.Ordinal) && !_isClosing && _activeNode is not null && _snapshot.Settings.AutoReconnect &&
@@ -862,6 +1165,7 @@ public partial class MainWindow : Window
         SidebarStatusText.Text = connected ? "Ядро запущено" : "Не подключено";
         SidebarStatusDot.Fill = connected ? new SolidColorBrush(Color.FromRgb(66, 220, 203)) : new SolidColorBrush(Color.FromRgb(131, 146, 168));
         UpdateConnectionHeadline();
+        UpdateTrayMenu();
     }
 
     private void UpdateConnectionHeadline()
@@ -949,12 +1253,21 @@ public partial class MainWindow : Window
     private async void OnClosing(object? sender, CancelEventArgs e)
     {
         if (_allowClose) return;
+        if (!_forceExit && _snapshot.Settings.MinimizeToTray && _trayIcon?.Visible == true)
+        {
+            e.Cancel = true;
+            HideToTray();
+            AppendLog("Окно скрыто в системный трей; VPN и фоновые обновления продолжают работать.");
+            return;
+        }
         e.Cancel = true;
         if (_isClosing) return;
         _isClosing = true;
         try
         {
             _reconnectCts?.Cancel();
+            _subscriptionUpdateCts?.Cancel();
+            _subscriptionUpdateTimer.Stop();
             await _engine.StopAsync();
             SafeRestoreSystemProxy();
             SaveSnapshot();

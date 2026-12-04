@@ -1,7 +1,7 @@
-<Window x:Class="TornexVPN.Desktop.MainWindow"
+﻿<Window x:Class="TornexVPN.Desktop.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Tornex VPN" Width="1320" Height="850" MinWidth="1120" MinHeight="720" Closing="OnClosing" UseLayoutRounding="True" SnapsToDevicePixels="True"
+        Title="Tornex VPN" Width="1320" Height="850" MinWidth="1120" MinHeight="720" Closing="OnClosing" StateChanged="MainWindow_StateChanged" UseLayoutRounding="True" SnapsToDevicePixels="True"
         WindowStartupLocation="CenterScreen" Background="{StaticResource BgBrush}">
   <Grid>
     <Grid.ColumnDefinitions><ColumnDefinition Width="244"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
@@ -24,6 +24,7 @@
           <Button x:Name="NavSubs" Content="▤   Подписки" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavSubs_Click" />
           <Button x:Name="NavRouting" Content="⌘   Маршрутизация" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavRouting_Click" />
           <Button x:Name="NavSettings" Content="⚙   Настройки" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavSettings_Click" />
+          <Button x:Name="NavRoadmap" Content="☑   Готовность" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavRoadmap_Click" />
           <Button x:Name="NavLogs" Content="≋   Журнал" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavLogs_Click" />
         </StackPanel>
         <StackPanel DockPanel.Dock="Bottom">
@@ -185,8 +186,10 @@
               <DataGrid.Columns>
                 <DataGridTextColumn Header="ПОДПИСКА" Binding="{Binding Name}" Width="*" />
                 <DataGridTextColumn Header="URL" Binding="{Binding Url}" Width="2*" />
-                <DataGridTextColumn Header="СЕРВЕРОВ" Binding="{Binding NodeIds.Count}" Width="100" />
-                <DataGridTextColumn Header="ОБНОВЛЕНА" Binding="{Binding UpdatedAt, StringFormat=dd.MM.yyyy HH:mm}" Width="150" />
+                <DataGridTextColumn Header="СЕРВЕРОВ" Binding="{Binding NodeIds.Count}" Width="90" />
+                <DataGridTextColumn Header="ТРАФИК" Binding="{Binding UsageDisplay}" Width="180" />
+                <DataGridTextColumn Header="ИСТЕКАЕТ" Binding="{Binding ExpiryDisplay}" Width="145" />
+                <DataGridTextColumn Header="ОБНОВЛЕНА" Binding="{Binding UpdatedAt, StringFormat=dd.MM.yyyy HH:mm}" Width="145" />
               </DataGrid.Columns>
             </DataGrid>
             <StackPanel x:Name="SubscriptionsEmptyState" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="500" Margin="24">
@@ -305,8 +308,22 @@
           </Border>
           <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20">
             <StackPanel>
-              <TextBlock Text="ПОВЕДЕНИЕ" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
+              <TextBlock Text="ПОВЕДЕНИЕ WINDOWS" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
               <CheckBox x:Name="AutoReconnectCheck" Content="Автоматически повторять подключение при аварийном завершении ядра (до 3 попыток)" Margin="0,14,0,0" Foreground="{StaticResource TextBrush}" Checked="SettingChanged" Unchecked="SettingChanged" />
+              <CheckBox x:Name="MinimizeToTrayCheck" Content="Сворачивать в системный трей; VPN продолжает работать при скрытом окне" Margin="0,10,0,0" Foreground="{StaticResource TextBrush}" Checked="SettingChanged" Unchecked="SettingChanged" />
+              <CheckBox x:Name="LaunchAtLoginCheck" Content="Запускать Tornex вместе с Windows (через Планировщик заданий с повышенными правами)" Margin="0,10,0,0" Foreground="{StaticResource TextBrush}" Checked="SettingChanged" Unchecked="SettingChanged" />
+              <CheckBox x:Name="AutoUpdateSubscriptionsCheck" Content="Автоматически обновлять подписки, пока Tornex запущен" Margin="0,10,0,0" Foreground="{StaticResource TextBrush}" Checked="SettingChanged" Unchecked="SettingChanged" />
+              <Grid Margin="24,8,0,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="170"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <TextBlock Text="Интервал обновления" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" FontSize="11" />
+                <ComboBox x:Name="SubscriptionUpdateIntervalBox" Grid.Column="1" SelectionChanged="SettingChanged">
+                  <ComboBoxItem Content="Каждые 6 часов" Tag="6" />
+                  <ComboBoxItem Content="Каждые 12 часов" Tag="12" />
+                  <ComboBoxItem Content="Раз в сутки" Tag="24" />
+                  <ComboBoxItem Content="Раз в 2 дня" Tag="48" />
+                </ComboBox>
+                <TextBlock Grid.Column="2" Text="Работает, пока приложение открыто или находится в трее; не является фоновой службой Windows." VerticalAlignment="Center" Margin="12,0,0,0" Foreground="{StaticResource MutedBrush}" FontSize="10" TextWrapping="Wrap" />
+              </Grid>
               <TextBlock Text="Безопасность: локальная база защищается Windows DPAPI для текущей учётной записи. Во время работы ядра временный runtime JSON содержит ключи доступа в открытом виде; файл .nxb отдельно защищается парольной фразой." Margin="0,14,0,0" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" FontSize="11" />
             </StackPanel>
           </Border>
@@ -321,6 +338,69 @@
             </StackPanel>
           </Border>
           <Button Content="Сохранить настройки" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left" Margin="0,14,0,0" Click="SaveSettings_Click" />
+        </StackPanel>
+      </ScrollViewer>
+
+
+      <!-- Release readiness / implementation checklist -->
+      <ScrollViewer x:Name="RoadmapPage" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+        <StackPanel>
+          <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="22" Margin="0,0,0,14">
+            <StackPanel>
+              <TextBlock Text="ГОТОВНОСТЬ РЕАЛИЗАЦИИ ФУНКЦИЙ" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
+              <Grid Margin="0,12,0,7">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBlock Text="Этап 1.4.0 · Windows desktop" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1" Text="{Binding ReleaseProgressText}" FontSize="25" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" HorizontalAlignment="Right" />
+              </Grid>
+              <ProgressBar x:Name="ImplementationProgressBar" Height="13" Minimum="0" Maximum="100" Value="{Binding ReleaseProgress}" Foreground="{StaticResource AccentBrush}" Background="#263650" BorderThickness="0" />
+              <TextBlock Text="Процент считает только функции, включённые в объём текущего этапа. Ручные тесты, сетевые испытания и приёмка намеренно не входят в знаменатель." Margin="0,10,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" />
+            </StackPanel>
+          </Border>
+          <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20" Margin="0,0,0,14">
+            <StackPanel>
+              <TextBlock Text="СДЕЛАНО В ЭТОМ ЭТАПЕ" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
+              <ItemsControl ItemsSource="{Binding ImplementedItems}" Margin="0,10,0,0">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Grid Margin="0,5,0,5">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                      <TextBlock Text="✓" Foreground="{StaticResource AccentBrush}" FontSize="16" FontWeight="Bold" VerticalAlignment="Top" />
+                      <StackPanel Grid.Column="1">
+                        <TextBlock Text="{Binding Title}" FontSize="12" FontWeight="SemiBold" />
+                        <TextBlock Text="{Binding Description}" FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                      </StackPanel>
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+          <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20" Margin="0,0,0,14">
+            <StackPanel>
+              <TextBlock Text="ОСТАЛОСЬ В ОБЩЕМ ПЛАНЕ ПРОЕКТА" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
+              <ItemsControl ItemsSource="{Binding RemainingItems}" Margin="0,10,0,0">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Grid Margin="0,5,0,5">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                      <TextBlock Text="○" Foreground="#D5A85B" FontSize="16" FontWeight="Bold" VerticalAlignment="Top" />
+                      <StackPanel Grid.Column="1">
+                        <TextBlock Text="{Binding Title}" FontSize="12" FontWeight="SemiBold" />
+                        <TextBlock Text="{Binding Description}" FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                      </StackPanel>
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+          <Border Background="#142239" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="12" Padding="15">
+            <StackPanel>
+              <TextBlock Text="НЕ ВХОДИТ В ПРОЦЕНТ РЕАЛИЗАЦИИ" Foreground="{StaticResource AccentBrush}" FontSize="10" FontWeight="SemiBold" />
+              <TextBlock Text="Проверка сборки на Windows 10/11, проверка UDP/TCP-трафика, DNS и IPv6, аварийное отключение сети, регрессионные испытания, цифровая подпись и приёмка пользователем. Эти задачи остаются отдельным этапом и не отмечаются как выполненные." Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,7,0,0" />
+            </StackPanel>
+          </Border>
         </StackPanel>
       </ScrollViewer>
 
@@ -339,7 +419,7 @@
       <Border Grid.Row="2" Background="#0E192B" CornerRadius="9" Padding="10,7" Margin="0,13,0,0">
         <Grid>
           <TextBlock x:Name="FooterStatus" Text="Готово" FontSize="10" Foreground="{StaticResource MutedBrush}" />
-          <TextBlock Text="TUN: sing-box · Windows" FontSize="10" Foreground="#64758F" HorizontalAlignment="Right" />
+          <TextBlock Text="TUN: sing-box · Windows · v1.4.0" FontSize="10" Foreground="#64758F" HorizontalAlignment="Right" />
         </Grid>
       </Border>
     </Grid>
