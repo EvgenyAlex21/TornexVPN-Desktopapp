@@ -1,6 +1,10 @@
 using System.Diagnostics;
 using System.Security.Principal;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
+using TornexVPN.Desktop.Core.Engine;
 
 namespace TornexVPN.Desktop.Core;
 
@@ -21,6 +25,15 @@ public sealed class SingBoxEngine : IAsyncDisposable
     public event Action<EngineStatus>? StatusChanged;
     public event Action<string>? LogLine;
     public EngineStatus Status { get; private set; } = EngineStatus.Offline;
+    /// <summary>Монитор трафика (Clash API ядра) — доступен, пока ядро запущено.</summary>
+    public TrafficMonitor? Traffic { get; private set; }
+
+    private static int FindFreePort()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try { return ((IPEndPoint)listener.LocalEndpoint).Port; } finally { listener.Stop(); }
+    }
     public string ConfigPath => Path.Combine(_dataDirectory, "active-windows.json");
     public string LogPath => Path.Combine(_dataDirectory, "sing-box.log");
     public string BinaryPath => Path.Combine(AppContext.BaseDirectory, "runtime", "sing-box.exe");
@@ -41,7 +54,11 @@ public sealed class SingBoxEngine : IAsyncDisposable
 
             SetStatus(new EngineStatus(TunnelState.Starting, "Проверяем конфигурацию sing-box…"));
             Directory.CreateDirectory(_dataDirectory);
-            var config = SingBoxConfigFactory.Build(profile, settings);
+            var apiPort = FindFreePort();
+            var apiSecret = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            var config = SingBoxConfigFactory.Build(profile, settings, new BuildOptions(_dataDirectory, apiPort, apiSecret));
+            Traffic?.Dispose();
+            Traffic = new TrafficMonitor(apiPort, apiSecret);
             await File.WriteAllTextAsync(ConfigPath, config, new UTF8Encoding(false), cancellationToken);
 
             var check = await RunOneShotAsync("check", ["-c", ConfigPath], cancellationToken);

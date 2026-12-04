@@ -39,6 +39,11 @@ public static class AndroidSnapshotCodec
                 item["hideServers"] = subscription.HideServers;
                 item["showOnHome"] = subscription.ShowOnHome;
                 item["enabled"] = subscription.Enabled;
+                item["allowInsecureTls"] = subscription.AllowInsecureTls;
+                item["sendHwidCookie"] = subscription.SendHwidCookie;
+                item["keepExpanded"] = subscription.KeepExpanded;
+                if (subscription.CustomRefreshIntervalMinutes is { } custom) item["customRefreshIntervalMinutes"] = custom;
+                else item.Remove("customRefreshIntervalMinutes");
                 item["description"] = subscription.Description;
                 if (!string.IsNullOrWhiteSpace(subscription.WebPageUrl)) item["webPageUrl"] = subscription.WebPageUrl;
                 else item.Remove("webPageUrl");
@@ -129,6 +134,10 @@ public static class AndroidSnapshotCodec
                     HideServers = ReadBool(item, "hideServers", false),
                     ShowOnHome = ReadBool(item, "showOnHome", true),
                     Enabled = ReadBool(item, "enabled", true),
+                    AllowInsecureTls = ReadBool(item, "allowInsecureTls", false),
+                    SendHwidCookie = ReadBool(item, "sendHwidCookie", false),
+                    KeepExpanded = ReadBool(item, "keepExpanded", false),
+                    CustomRefreshIntervalMinutes = item["customRefreshIntervalMinutes"] is null ? null : Math.Clamp(ReadInt(item, "customRefreshIntervalMinutes", 1440), 30, 43800),
                     Description = ReadString(item, "description", ""),
                     WebPageUrl = ReadNullableString(item, "webPageUrl"),
                     SupportUrl = ReadNullableString(item, "supportUrl"),
@@ -143,58 +152,9 @@ public static class AndroidSnapshotCodec
         return new AppSnapshot { Nodes = nodes, Subscriptions = subscriptions, Settings = settings, SelectedNodeId = selectedId };
     }
 
-    private static JsonObject SerializeSettings(AppSettings settings)
-    {
-        var json = settings.AdditionalAndroidSettings?.DeepClone() as JsonObject ?? new JsonObject();
-        json["dnsMode"] = settings.DnsMode;
-        json["routingMode"] = settings.RoutingMode;
-        json["directDomains"] = ToJsonArray(settings.DirectDomains);
-        json["proxyDomains"] = ToJsonArray(settings.ProxyDomains);
-        json["blockedDomains"] = ToJsonArray(settings.BlockedDomains);
-        json["autoReconnect"] = settings.AutoReconnect;
-        json["bypassLan"] = settings.BypassLan;
-        json["autoRefreshSubscriptions"] = settings.AutoRefreshSubscriptions;
-        json["autoPingServers"] = settings.AutoPingServers;
-        json["latencyTestUrl"] = settings.LatencyTestUrl;
-        json["autoRefreshOnLaunch"] = settings.AutoRefreshOnLaunch;
-        json["subscriptionRefreshIntervalMinutes"] = settings.SubscriptionRefreshIntervalMinutes;
-        json["subscriptionRequestTimeoutSeconds"] = settings.SubscriptionTimeoutSeconds;
-        json["sniffingEnabled"] = settings.SniffingEnabled;
-        json["mtu"] = settings.Mtu;
-        json["tunIpv4Cidr"] = settings.TunIpv4Cidr;
-        json["tunIpv6Cidr"] = settings.TunIpv6Cidr;
-        json["dnsStrategy"] = settings.DnsStrategy;
-        json["logLevel"] = settings.LogLevel;
-        json["confirmDelete"] = settings.ConfirmDelete;
-        json["themeMode"] = settings.ThemeMode;
-        return json;
-    }
+    private static JsonObject SerializeSettings(AppSettings settings) => SettingsCodec.Write(settings);
 
-    private static AppSettings DeserializeSettings(JsonObject json) => new()
-    {
-        ThemeMode = ReadString(json, "themeMode", "dark"),
-        RoutingMode = ReadString(json, "routingMode", "all"),
-        DnsMode = ReadString(json, "dnsMode", "cloudflare"),
-        DnsStrategy = ReadString(json, "dnsStrategy", "prefer_ipv4"),
-        AutoReconnect = ReadBool(json, "autoReconnect", true),
-        BypassLan = ReadBool(json, "bypassLan", true),
-        AutoRefreshSubscriptions = ReadBool(json, "autoRefreshSubscriptions", false),
-        AutoPingServers = ReadBool(json, "autoPingServers", false),
-        AutoRefreshOnLaunch = ReadBool(json, "autoRefreshOnLaunch", false),
-        SniffingEnabled = ReadBool(json, "sniffingEnabled", true),
-        Mtu = Math.Clamp(ReadInt(json, "mtu", 1400), 1280, 9000),
-        TunIpv4Cidr = ReadString(json, "tunIpv4Cidr", "172.19.0.1/30"),
-        TunIpv6Cidr = ReadString(json, "tunIpv6Cidr", "fdfe:dcba:9876::1/126"),
-        LogLevel = ReadString(json, "logLevel", "warn"),
-        LatencyTestUrl = ReadString(json, "latencyTestUrl", "https://www.gstatic.com/generate_204"),
-        SubscriptionTimeoutSeconds = Math.Clamp(ReadInt(json, "subscriptionRequestTimeoutSeconds", 15), 5, 60),
-        SubscriptionRefreshIntervalMinutes = Math.Clamp(ReadInt(json, "subscriptionRefreshIntervalMinutes", 1440), 30, 43800),
-        ConfirmDelete = ReadBool(json, "confirmDelete", true),
-        DirectDomains = ReadStringList(json, "directDomains", 200),
-        ProxyDomains = ReadStringList(json, "proxyDomains", 200),
-        BlockedDomains = ReadStringList(json, "blockedDomains", 200),
-        AdditionalAndroidSettings = (JsonObject)json.DeepClone()
-    };
+    private static AppSettings DeserializeSettings(JsonObject json) => SettingsCodec.Read(json);
 
     private static JsonArray ToJsonArray(IEnumerable<string> values) => new(values.Select(x => (JsonNode?)JsonValue.Create(x)).ToArray());
     private static List<string> ReadStringList(JsonObject obj, string key, int limit) => obj[key] is JsonArray array
