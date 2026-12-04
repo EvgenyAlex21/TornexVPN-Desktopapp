@@ -17,6 +17,41 @@ public sealed class CoreInstaller
     private static readonly HttpClient Http = CreateClient();
     public bool IsInstalled => File.Exists(AppPaths.CoreExecutable);
 
+
+    public string? GetInstalledVersion()
+    {
+        if (!IsInstalled) return null;
+        try
+        {
+            var info = new ProcessStartInfo
+            {
+                FileName = AppPaths.CoreExecutable,
+                WorkingDirectory = AppPaths.CoreDirectory,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                StandardErrorEncoding = System.Text.Encoding.UTF8
+            };
+            info.ArgumentList.Add("version");
+            using var process = Process.Start(info);
+            if (process is null) return null;
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(5000))
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                return null;
+            }
+            var output = (stdoutTask.GetAwaiter().GetResult() + Environment.NewLine + stderrTask.GetAwaiter().GetResult()).Trim();
+            if (process.ExitCode != 0 || output.Length == 0) return null;
+            var firstLine = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+            return firstLine is { Length: > 0 } ? firstLine : null;
+        }
+        catch { return null; }
+    }
+
     public async Task InstallAsync(IProgress<string>? progress = null, CancellationToken cancellationToken = default)
     {
         AppPaths.EnsureDirectories();
@@ -43,6 +78,8 @@ public sealed class CoreInstaller
         await using var assetStream = await assetResponse.Content.ReadAsStreamAsync(cancellationToken);
         using var archiveBuffer = new MemoryStream();
         var downloadBuffer = new byte[64 * 1024];
+        var expectedLength = assetResponse.Content.Headers.ContentLength;
+        var lastReportedPercent = -1;
         while (true)
         {
             var read = await assetStream.ReadAsync(downloadBuffer, cancellationToken);
@@ -50,6 +87,17 @@ public sealed class CoreInstaller
             if (archiveBuffer.Length + read > MaxCoreArchiveBytes)
                 throw new InvalidDataException("Архив sing-box превышает допустимый размер 100 МБ.");
             archiveBuffer.Write(downloadBuffer, 0, read);
+            if (expectedLength is > 0)
+            {
+                var percent = (int)Math.Clamp(archiveBuffer.Length * 100L / expectedLength.Value, 0, 100);
+                if (percent >= lastReportedPercent + 5)
+                {
+                    lastReportedPercent = percent;
+                    progress?.Report($"Загрузка sing-box… {percent}% ({archiveBuffer.Length / 1024 / 1024} МБ)");
+                }
+            }
+            else if (archiveBuffer.Length / (8 * 1024 * 1024) != (archiveBuffer.Length - read) / (8 * 1024 * 1024))
+                progress?.Report($"Загрузка sing-box… {archiveBuffer.Length / 1024 / 1024} МБ");
         }
         var bytes = archiveBuffer.ToArray();
         var actualDigest = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -82,7 +130,13 @@ public sealed class CoreInstaller
                 File.Move(file, target, overwrite: true);
             }
             File.Move(Path.Combine(staging, "sing-box.exe"), destination, overwrite: true);
-            progress?.Report($"sing-box {PinnedVersion} установлен ({assetName}).");
+            var detectedVersion = GetInstalledVersion();
+            if (detectedVersion is null || !detectedVersion.Contains(PinnedVersion, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(destination); } catch { }
+                throw new InvalidDataException("Файл ядра загружен, но проверка команды `sing-box version` не подтвердила ожидаемую версию " + PinnedVersion + ".");
+            }
+            progress?.Report($"sing-box {PinnedVersion} установлен и проверен ({assetName}).");
         }
         finally
         {

@@ -20,7 +20,8 @@ public partial class MainWindow : Window
     private readonly EncryptedStore _store = new();
     private readonly CoreInstaller _coreInstaller = new();
     private readonly SubscriptionService _subscriptionsService = new();
-    private readonly TcpProbeService _tcpProbe = new();
+    private readonly EndpointProbeService _endpointProbe = new();
+    private readonly TunnelDiagnosticsService _tunnelDiagnostics = new();
     private readonly VpnEngine _engine = new();
     private readonly ObservableCollection<NodeProfile> _nodes = [];
     private readonly ObservableCollection<SubscriptionProfile> _subscriptions = [];
@@ -29,6 +30,7 @@ public partial class MainWindow : Window
     private bool _initialized;
     private bool _allowClose;
     private bool _isClosing;
+    private bool _isProbingEndpoints;
     private NodeProfile? _activeNode;
     private CancellationTokenSource? _reconnectCts;
     private string _currentPage = "home";
@@ -172,6 +174,12 @@ public partial class MainWindow : Window
             MessageBox.Show(this, "Ядро sing-box ещё не установлено. Нажмите «Установить ядро» в верхней части окна.", "Tornex VPN", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
+        if (_coreInstaller.GetInstalledVersion() is null)
+        {
+            MessageBox.Show(this, "Файл sing-box.exe найден, но команда `sing-box version` не выполняется. Переустановите ядро через кнопку в верхней части окна.", "Tornex VPN — проверка ядра", MessageBoxButton.OK, MessageBoxImage.Warning);
+            UpdateCoreStatus();
+            return;
+        }
         try
         {
             _snapshot.SelectedNodeId = node.Id;
@@ -265,6 +273,7 @@ public partial class MainWindow : Window
         }
         var subscription = new SubscriptionProfile { Name = uri.Host, Url = uri.ToString() };
         _subscriptions.Add(subscription);
+        UpdateServerCount();
         try
         {
             await RefreshSubscriptionAsync(subscription);
@@ -274,6 +283,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             _subscriptions.Remove(subscription);
+            UpdateServerCount();
             AppendLog("Подписка не добавлена: " + ex.Message);
             MessageBox.Show(this, ex.Message, "Не удалось загрузить подписку", MessageBoxButton.OK, MessageBoxImage.Error);
         }
@@ -370,24 +380,141 @@ public partial class MainWindow : Window
         var node = SelectedGridNode();
         if (node is null)
         {
-            MessageBox.Show(this, "Выберите сервер для проверки.", "TCP-проверка", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(this, "Выберите сервер для проверки.", "Проверка endpoint", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
+        if (_engine.IsRunning)
+        {
+            MessageBox.Show(this, "Для независимой проверки endpoint сначала отключите VPN-туннель.", "Проверка endpoint", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (_isProbingEndpoints) return;
+        _isProbingEndpoints = true;
         if (sender is System.Windows.Controls.Button button) button.IsEnabled = false;
+        ProbeAllButton.IsEnabled = false;
         try
         {
-            var milliseconds = await _tcpProbe.ProbeAsync(node);
-            node.SetTcpProbeResult((int)Math.Min(milliseconds, int.MaxValue));
-            AppendLog($"TCP endpoint {node.Endpoint}: соединение установлено за {milliseconds} мс.");
-            FooterStatus.Text = $"TCP endpoint доступен: {milliseconds} мс. Это не проверка VPN-аутентификации.";
+            var result = await _endpointProbe.ProbeAsync(node);
+            ApplyEndpointProbeResult(node, result);
+            FooterStatus.Text = result.Kind == EndpointProbeKind.TcpReachable
+                ? $"TCP endpoint доступен: {result.TcpConnectMilliseconds} мс. Это не VPN RTT."
+                : $"DNS разрешён: {result.DnsMilliseconds} мс. UDP-порт не проверялся.";
+            AppendLog($"Проверка {node.Endpoint}: {node.TcpLatencyDisplay}; {result.Note} IP={result.ResolvedAddress}.");
         }
         catch (Exception ex)
         {
             node.SetTcpProbeFailure(ex.Message);
-            AppendLog($"TCP endpoint {node.Endpoint}: {ex.Message}");
-            FooterStatus.Text = "TCP endpoint не прошёл проверку.";
+            AppendLog($"Проверка {node.Endpoint}: {ex.Message}");
+            FooterStatus.Text = "Проверка endpoint не пройдена. Подробности — во всплывающей подсказке и журнале.";
         }
-        finally { if (sender is System.Windows.Controls.Button restoreButton) restoreButton.IsEnabled = true; }
+        finally
+        {
+            _isProbingEndpoints = false;
+            if (sender is System.Windows.Controls.Button restoreButton) restoreButton.IsEnabled = !_engine.IsRunning;
+            ProbeAllButton.IsEnabled = !_engine.IsRunning && _nodes.Count > 0;
+            SelectFastestButton.IsEnabled = _nodes.Any(n => n.LastTcpLatencyMs.HasValue);
+        }
+    }
+
+    private async void ProbeAllNodes_Click(object sender, RoutedEventArgs e)
+    {
+        if (_nodes.Count == 0)
+        {
+            FooterStatus.Text = "Сначала импортируйте хотя бы один профиль.";
+            return;
+        }
+        if (_engine.IsRunning)
+        {
+            MessageBox.Show(this, "Для независимой проверки endpoint сначала отключите VPN-туннель.", "Проверка endpoint", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (_isProbingEndpoints) return;
+
+        _isProbingEndpoints = true;
+        ProbeAllButton.IsEnabled = false;
+        SelectFastestButton.IsEnabled = false;
+        FooterStatus.Text = $"Проверяем { _nodes.Count } endpoint…";
+        var targets = _nodes.ToArray();
+        var completed = 0;
+        var tcpReachable = 0;
+        var dnsOnly = 0;
+        var failed = 0;
+        using var concurrency = new SemaphoreSlim(5, 5);
+        try
+        {
+            var tasks = targets.Select(async node =>
+            {
+                await concurrency.WaitAsync();
+                try
+                {
+                    try
+                    {
+                        var result = await _endpointProbe.ProbeAsync(node);
+                        await Dispatcher.InvokeAsync(() => ApplyEndpointProbeResult(node, result));
+                        if (result.Kind == EndpointProbeKind.TcpReachable) Interlocked.Increment(ref tcpReachable);
+                        else Interlocked.Increment(ref dnsOnly);
+                    }
+                    catch (Exception ex)
+                    {
+                        await Dispatcher.InvokeAsync(() => node.SetTcpProbeFailure(ex.Message));
+                        Interlocked.Increment(ref failed);
+                    }
+                }
+                finally
+                {
+                    concurrency.Release();
+                    var count = Interlocked.Increment(ref completed);
+                    await Dispatcher.InvokeAsync(() => { FooterStatus.Text = $"Проверка endpoint: {count}/{targets.Length}…"; });
+                }
+            }).ToArray();
+
+            await Task.WhenAll(tasks);
+            SaveSnapshot();
+            var fastest = targets.Where(n => n.LastTcpLatencyMs.HasValue).OrderBy(n => n.LastTcpLatencyMs).FirstOrDefault();
+            SelectFastestButton.IsEnabled = fastest is not null;
+            FooterStatus.Text = $"Проверка завершена: TCP доступен {tcpReachable}, DNS-only {dnsOnly}, ошибок {failed}. TCP connect-time — не VPN RTT.";
+            AppendLog($"Пакетная проверка endpoint завершена: TCP {tcpReachable}, DNS-only {dnsOnly}, ошибок {failed}.");
+        }
+        finally
+        {
+            _isProbingEndpoints = false;
+            ProbeAllButton.IsEnabled = !_engine.IsRunning && _nodes.Count > 0;
+        }
+    }
+
+    private static void ApplyEndpointProbeResult(NodeProfile node, EndpointProbeResult result)
+    {
+        if (result.Kind == EndpointProbeKind.TcpReachable)
+        {
+            node.SetTcpProbeResult(
+                (int)Math.Min(result.DnsMilliseconds, int.MaxValue),
+                (int)Math.Min(result.TcpConnectMilliseconds ?? 0, int.MaxValue),
+                result.ResolvedAddress);
+        }
+        else
+        {
+            node.SetDnsOnlyProbeResult((int)Math.Min(result.DnsMilliseconds, int.MaxValue), result.ResolvedAddress);
+        }
+    }
+
+    private void SelectFastestNode_Click(object sender, RoutedEventArgs e)
+    {
+        var fastest = _nodes.Where(n => n.LastTcpLatencyMs.HasValue)
+            .OrderBy(n => n.LastTcpLatencyMs)
+            .FirstOrDefault();
+        if (fastest is null)
+        {
+            MessageBox.Show(this, "Нет успешных TCP-проверок. Нажмите «Проверить все» или проверьте TCP-профили отдельно. Для UDP-профилей TCP-тест неприменим.", "Быстрый сервер", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        _selectedNode = fastest;
+        _snapshot.SelectedNodeId = fastest.Id;
+        NodesGrid.SelectedItem = fastest;
+        HomeNodesGrid.SelectedItem = fastest;
+        SaveSnapshot();
+        UpdateConnectionHeadline();
+        FooterStatus.Text = $"Выбран {fastest.Name}: TCP connect {fastest.LastTcpLatencyMs} мс. Это не измерение VPN RTT.";
+        AppendLog($"Выбран профиль с минимальным TCP connect-time: {fastest.Name} ({fastest.LastTcpLatencyMs} мс).");
     }
 
     private void RenameNode_Click(object sender, RoutedEventArgs e)
@@ -440,7 +567,33 @@ public partial class MainWindow : Window
 
     private void SearchBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e) => RefreshNodeView();
     private void RefreshNodeView() { _nodesView?.Refresh(); UpdateServerCount(); }
-    private void UpdateServerCount() => ServerCountText.Text = $"{_nodes.Count} серверов · {_nodes.Count(n => n.Favorite)} в избранном";
+    private void UpdateServerCount()
+    {
+        if (ServerCountText is not null)
+            ServerCountText.Text = $"{_nodes.Count} серверов · {_nodes.Count(n => n.Favorite)} в избранном";
+        if (ProbeAllButton is not null) ProbeAllButton.IsEnabled = _nodes.Count > 0 && !_engine.IsRunning && !_isProbingEndpoints;
+        if (SelectFastestButton is not null) SelectFastestButton.IsEnabled = _nodes.Any(n => n.LastTcpLatencyMs.HasValue) && !_engine.IsRunning;
+        var visibleCount = _nodesView?.Cast<NodeProfile>().Count() ?? _nodes.Count;
+        var noVisibleNodes = visibleCount == 0;
+        if (HomeEmptyState is not null)
+        {
+            HomeEmptyState.Visibility = noVisibleNodes ? Visibility.Visible : Visibility.Collapsed;
+            HomeEmptyTitle.Text = _nodes.Count == 0 ? "Список серверов пока пуст" : "По текущему поиску серверы не найдены";
+            HomeEmptySubtitle.Text = _nodes.Count == 0
+                ? "Добавьте ссылку, файл конфигурации или HTTPS-подписку."
+                : "Очистите строку поиска на вкладке «Серверы» или измените запрос.";
+        }
+        if (ServersEmptyState is not null)
+        {
+            ServersEmptyState.Visibility = noVisibleNodes ? Visibility.Visible : Visibility.Collapsed;
+            ServersEmptyTitle.Text = _nodes.Count == 0 ? "Добавьте первый сервер" : "Совпадений не найдено";
+            ServersEmptySubtitle.Text = _nodes.Count == 0
+                ? "Вставьте VLESS/VMess/Trojan-ссылку, импортируйте файл или добавьте подписку."
+                : "Измените поисковый запрос или очистите поле поиска.";
+        }
+        if (SubscriptionsEmptyState is not null)
+            SubscriptionsEmptyState.Visibility = _subscriptions.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     private void LoadSettingsToUi()
     {
@@ -604,10 +757,12 @@ public partial class MainWindow : Window
     private void UpdateCoreStatus()
     {
         var installed = _coreInstaller.IsInstalled;
-        CoreStatusText.Text = installed ? $"sing-box {CoreInstaller.PinnedVersion}" : "Ядро не установлено";
-        CoreVersionText.Text = installed ? $"v{CoreInstaller.PinnedVersion}" : "Не установлено";
-        CoreDot.Fill = installed ? new SolidColorBrush(Color.FromRgb(66, 220, 203)) : new SolidColorBrush(Color.FromRgb(131, 146, 168));
+        var detected = installed ? _coreInstaller.GetInstalledVersion() : null;
+        CoreStatusText.Text = !installed ? "Ядро не установлено" : detected is null ? "Ядро найдено, проверка не пройдена" : detected;
+        CoreVersionText.Text = !installed ? "Не установлено" : detected ?? "Не удалось запустить";
+        CoreDot.Fill = detected is not null ? new SolidColorBrush(Color.FromRgb(66, 220, 203)) : new SolidColorBrush(Color.FromRgb(209, 147, 73));
         InstallCoreButton.Content = installed ? "↻  Переустановить ядро" : "↓  Установить ядро";
+        UpdateConnectionHeadline();
     }
 
     private void OnEngineStateChanged(bool running, string status)
@@ -670,8 +825,11 @@ public partial class MainWindow : Window
     private void UpdateConnectionUi(bool connected, NodeProfile? node)
     {
         ConnectButton.Content = connected ? "Отключиться" : "Подключиться";
+        TrafficCheckButton.IsEnabled = connected;
+        ProbeAllButton.IsEnabled = !connected && _nodes.Count > 0 && !_isProbingEndpoints;
+        SelectFastestButton.IsEnabled = !connected && _nodes.Any(n => n.LastTcpLatencyMs.HasValue);
         ConnectionHeadline.Text = connected ? "Туннель запущен." : "Ваше подключение.\nВаши правила.";
-        ConnectionDescription.Text = connected ? $"Активный профиль: {node?.Name ?? "выбранный сервер"}. Трафик автоматически не проверялся." : "Выберите сервер и запустите туннель.";
+        ConnectionDescription.Text = connected ? $"Активный профиль: {node?.Name ?? "выбранный сервер"}. Проверьте прохождение трафика отдельным тестом." : "Выберите сервер и запустите туннель.";
         SidebarStatusText.Text = connected ? "Ядро запущено" : "Не подключено";
         SidebarStatusDot.Fill = connected ? new SolidColorBrush(Color.FromRgb(66, 220, 203)) : new SolidColorBrush(Color.FromRgb(131, 146, 168));
         UpdateConnectionHeadline();
@@ -680,8 +838,52 @@ public partial class MainWindow : Window
     private void UpdateConnectionHeadline()
     {
         if (_engine.IsRunning) return;
+        if (!_coreInstaller.IsInstalled)
+        {
+            ConnectionHeadline.Text = "Настройте Tornex VPN.";
+            ConnectionDescription.Text = "Шаг 1. Установите sing-box. Шаг 2. Добавьте сервер или HTTPS-подписку.";
+            return;
+        }
         var node = _selectedNode;
-        if (node is not null) ConnectionDescription.Text = $"Выбран сервер: {node.Name} · {node.Endpoint}";
+        if (node is null)
+        {
+            ConnectionHeadline.Text = "Добавьте первый сервер.";
+            ConnectionDescription.Text = "Вставьте VLESS/VMess/Trojan-ссылку, импортируйте конфигурацию или добавьте подписку.";
+            return;
+        }
+        ConnectionHeadline.Text = "Ваше подключение.\nВаши правила.";
+        ConnectionDescription.Text = $"Выбран сервер: {node.Name} · {node.Endpoint}";
+    }
+
+    private async void TrafficCheck_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_engine.IsRunning)
+        {
+            FooterStatus.Text = "Сначала запустите VPN-туннель.";
+            return;
+        }
+        TrafficCheckButton.IsEnabled = false;
+        TrafficCheckButton.Content = "Проверяем…";
+        FooterStatus.Text = "Проверка HTTPS-доступа и внешнего IP через сетевой стек Windows…";
+        try
+        {
+            var result = await _tunnelDiagnostics.CheckAsync();
+            var location = string.IsNullOrWhiteSpace(result.CountryCode) ? string.Empty : $" · {result.CountryCode}";
+            FooterStatus.Text = $"HTTPS доступен · {result.ElapsedMilliseconds} мс · внешний IP: {result.PublicIp}{location}";
+            AppendLog($"Сетевая проверка: HTTPS доступен за {result.ElapsedMilliseconds} мс; внешний IP {result.PublicIp}{location}. Запрос выполнен без системного прокси; это не комплексный тест утечек.");
+        }
+        catch (Exception ex)
+        {
+            FooterStatus.Text = "Сетевая проверка не пройдена. Подробности — в журнале.";
+            AppendLog("Сетевая проверка: " + ex.Message);
+            MessageBox.Show(this, "Не удалось получить ответ от диагностического HTTPS-сервера через сетевой стек Windows. Это может означать проблему с маршрутом, DNS, подключением к серверу или блокировку самого тестового адреса.\n\n" + ex.Message,
+                "Проверка интернет-доступа", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            TrafficCheckButton.Content = "Проверить интернет и внешний IP";
+            TrafficCheckButton.IsEnabled = _engine.IsRunning;
+        }
     }
 
     private void SafeRestoreSystemProxy()
