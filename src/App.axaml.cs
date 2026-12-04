@@ -1,4 +1,4 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Threading;
@@ -112,6 +112,17 @@ public sealed partial class App : Application
                 StartupLog.Write($"Хранилище загружено. Серверов: {target.Nodes.Count}; подписок: {target.Subscriptions.Count}.");
                 _ = window.RefreshSubscriptionsAfterStartupAsync();
             });
+
+            try
+            {
+                await WindowsSubscriptionTaskScheduler.SyncAsync(target);
+            }
+            catch (Exception schedulerException)
+            {
+                StartupLog.Write("Не удалось синхронизировать Windows Task Scheduler для подписок", schedulerException);
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                    window.SetStartupError("Не удалось настроить автообновление подписок: " + schedulerException.Message));
+            }
         }
         catch (Exception ex)
         {

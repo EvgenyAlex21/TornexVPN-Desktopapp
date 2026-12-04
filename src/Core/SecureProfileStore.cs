@@ -1,7 +1,8 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace TornexVPN.Desktop.Core;
 
@@ -16,6 +17,13 @@ public sealed class SecureProfileStore
     private static readonly byte[] Aad = "TornexVPN/Windows/Vault/v1"u8.ToArray();
     // Exact Android EncryptedBackup header: NXBK001\0 + big-endian PBKDF2 rounds + salt + IV.
     private static readonly byte[] BackupMagic = [0x4E, 0x58, 0x42, 0x4B, 0x30, 0x30, 0x31, 0x00];
+    // Legacy v2.1.0 stored the complete JSON snapshot as a raw DPAPI blob.
+    // This is the documented DPAPI provider GUID header emitted by CryptProtectData.
+    private static readonly byte[] LegacyDpapiMagic = [
+        0x01, 0x00, 0x00, 0x00, 0xD0, 0x8C, 0x9D, 0xDF,
+        0x01, 0x15, 0xD1, 0x11, 0x8C, 0x7A, 0x00, 0xC0,
+        0x4F, 0xC2, 0x97, 0xEB
+    ];
     private const int BackupIterations = 310_000;
     private const int BackupMinIterations = 200_000;
     private const int BackupMaxIterations = 1_000_000;
@@ -49,10 +57,26 @@ public sealed class SecureProfileStore
             if (!File.Exists(VaultPath))
                 return new AppSnapshot();
 
-            if (!File.Exists(KeyPath))
-                throw new CryptographicException("Не найден DPAPI-ключ хранилища. Данные не будут перезаписаны. Восстановите резервную копию .nxb.");
-
             var blob = await File.ReadAllBytesAsync(VaultPath, cancellationToken);
+            if (!File.Exists(KeyPath))
+            {
+                // Previous Windows releases protected the entire JSON vault directly with
+                // DPAPI (no separate key file). Migrate only when the exact legacy DPAPI
+                // signature is present and the current Windows user can successfully decrypt it.
+                if (IsLegacyDpapiBlob(blob))
+                {
+                    var legacySnapshot = TryDeserializeLegacyDpapiVault(blob);
+                    var legacyBackup = VaultPath + ".legacy.bak";
+                    if (!File.Exists(legacyBackup))
+                        File.Copy(VaultPath, legacyBackup, overwrite: false);
+                    await RestoreSnapshotUnderLockAsync(legacySnapshot, cancellationToken);
+                    TornexVPN.Desktop.StartupLog.Write($"Старое DPAPI-хранилище автоматически мигрировано. Серверов: {legacySnapshot.Nodes.Count}; подписок: {legacySnapshot.Subscriptions.Count}. Резерв исходного vault: {legacyBackup}");
+                    return legacySnapshot;
+                }
+
+                throw new CryptographicException("Не найден DPAPI-ключ хранилища. Файл не является распознанным старым DPAPI-vault; данные не изменены. Восстановите резервную копию .nxb или верните исходный DPAPI-ключ.");
+            }
+
             if (blob.Length < Magic.Length + 12 + 16 || blob.Length > MaxVaultPlaintext + Magic.Length + 12 + 16 || !blob.AsSpan(0, Magic.Length).SequenceEqual(Magic))
                 throw new CryptographicException("Файл защищённого хранилища повреждён или имеет неизвестный формат.");
 
@@ -78,6 +102,152 @@ public sealed class SecureProfileStore
             }
         }
         finally { _gate.Release(); }
+    }
+
+    private static bool IsLegacyDpapiBlob(ReadOnlySpan<byte> blob) =>
+        OperatingSystem.IsWindows() && blob.Length > LegacyDpapiMagic.Length &&
+        blob[..LegacyDpapiMagic.Length].SequenceEqual(LegacyDpapiMagic);
+
+    private static AppSnapshot TryDeserializeLegacyDpapiVault(byte[] blob)
+    {
+        byte[]? plain = null;
+        try
+        {
+            if (blob.Length > MaxVaultPlaintext + 64 * 1024)
+                throw new CryptographicException("Старый DPAPI-vault превышает допустимый размер 16 МиБ.");
+            plain = ProtectedData.Unprotect(blob, optionalEntropy: null, DataProtectionScope.CurrentUser);
+            using var document = JsonDocument.Parse(plain);
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.EnumerateObject().Any(property =>
+                    property.Name.Equals("Nodes", StringComparison.OrdinalIgnoreCase) ||
+                    property.Name.Equals("Subscriptions", StringComparison.OrdinalIgnoreCase) ||
+                    property.Name.Equals("Settings", StringComparison.OrdinalIgnoreCase)))
+                throw new CryptographicException("Старый DPAPI-vault расшифрован, но не содержит ожидаемой структуры Tornex AppSnapshot.");
+
+            var snapshot = JsonSerializer.Deserialize<AppSnapshot>(plain, JsonOptions)
+                ?? throw new CryptographicException("Старый DPAPI-vault не содержит снимок Tornex.");
+            snapshot.Nodes ??= [];
+            snapshot.Subscriptions ??= [];
+            snapshot.Settings ??= new AppSettings();
+            ApplyLegacyModelCompatibility(document.RootElement, snapshot);
+            return snapshot;
+        }
+        catch (Exception ex) when (ex is CryptographicException or JsonException or InvalidOperationException)
+        {
+            throw new CryptographicException(
+                "Обнаружен старый DPAPI-vault предыдущей версии Tornex, но Windows не смогла расшифровать или распознать его под текущей учётной записью. Исходный vault не изменён.", ex);
+        }
+        finally
+        {
+            if (plain is not null) CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    private static void ApplyLegacyModelCompatibility(JsonElement root, AppSnapshot snapshot)
+    {
+        if (TryGetProperty(root, "Settings", out var oldSettings) && oldSettings.ValueKind == JsonValueKind.Object)
+        {
+            if (TryGetProperty(oldSettings, "AutoUpdateSubscriptions", out var autoUpdate) &&
+                autoUpdate.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                snapshot.Settings.AutoRefreshSubscriptions = autoUpdate.GetBoolean();
+
+            if (TryGetProperty(oldSettings, "SubscriptionUpdateIntervalHours", out var hoursElement) &&
+                hoursElement.TryGetInt32(out var hours))
+                snapshot.Settings.SubscriptionRefreshIntervalMinutes = Math.Clamp(hours, 1, 730) * 60;
+
+            if (TryGetProperty(oldSettings, "DnsProvider", out var dnsElement) && dnsElement.ValueKind == JsonValueKind.String)
+            {
+                var dns = dnsElement.GetString()?.Trim().ToLowerInvariant();
+                snapshot.Settings.DnsMode = dns switch
+                {
+                    "google" or "google dns" => "google",
+                    "quad9" or "quad9 dns" => "quad9",
+                    _ => "cloudflare"
+                };
+                (snapshot.Settings.RemoteDnsAddress, snapshot.Settings.RemoteDnsServerName) = snapshot.Settings.DnsMode switch
+                {
+                    "google" => ("8.8.8.8", "dns.google"),
+                    "quad9" => ("9.9.9.9", "dns.quad9.net"),
+                    _ => ("1.1.1.1", "cloudflare-dns.com")
+                };
+            }
+
+            if (TryGetProperty(oldSettings, "TunIPv4", out var ipv4) && ipv4.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(ipv4.GetString()))
+                snapshot.Settings.TunIpv4Cidr = ipv4.GetString()!;
+            if (TryGetProperty(oldSettings, "TunIPv6", out var ipv6) && ipv6.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(ipv6.GetString()))
+                snapshot.Settings.TunIpv6Cidr = ipv6.GetString()!;
+
+            // Retain legacy Windows-only settings that do not have a safe direct equivalent
+            // in the current UI/model (for example old Kill Switch and updater metadata).
+            var mappedLegacy = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "AutoUpdateSubscriptions", "SubscriptionUpdateIntervalHours", "DnsProvider", "TunIPv4", "TunIPv6"
+            };
+            var currentNames = typeof(AppSettings).GetProperties().Select(property => property.Name)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var extras = new JsonObject();
+            foreach (var property in oldSettings.EnumerateObject())
+            {
+                if (currentNames.Contains(property.Name) || mappedLegacy.Contains(property.Name)) continue;
+                extras[property.Name] = JsonNode.Parse(property.Value.GetRawText());
+            }
+            if (extras.Count > 0)
+            {
+                snapshot.Settings.AdditionalAndroidSettings ??= new JsonObject();
+                foreach (var property in extras)
+                    snapshot.Settings.AdditionalAndroidSettings[property.Key] ??= property.Value?.DeepClone();
+            }
+        }
+
+        if (TryGetProperty(root, "Subscriptions", out var subscriptions) && subscriptions.ValueKind == JsonValueKind.Array)
+        {
+            var index = 0;
+            foreach (var oldSubscription in subscriptions.EnumerateArray())
+            {
+                if (index >= snapshot.Subscriptions.Count) break;
+                var current = snapshot.Subscriptions[index++];
+                if (current.Usage is not null || oldSubscription.ValueKind != JsonValueKind.Object) continue;
+                long? upload = ReadNullableInt64(oldSubscription, "UploadBytes");
+                long? download = ReadNullableInt64(oldSubscription, "DownloadBytes");
+                long? total = ReadNullableInt64(oldSubscription, "TotalBytes");
+                long? expires = null;
+                if (TryGetProperty(oldSubscription, "ExpiresAt", out var expiry) && expiry.ValueKind == JsonValueKind.String &&
+                    DateTimeOffset.TryParse(expiry.GetString(), out var expiryDate))
+                    expires = expiryDate.ToUnixTimeSeconds();
+                if (upload is not null || download is not null || total is not null || expires is not null)
+                {
+                    current.Usage = new SubscriptionUsage
+                    {
+                        UploadBytes = upload,
+                        DownloadBytes = download,
+                        TotalBytes = total,
+                        ExpiresAtEpochSeconds = expires,
+                        FetchedAt = current.UpdatedAt
+                    };
+                }
+            }
+        }
+    }
+
+    private static long? ReadNullableInt64(JsonElement element, string propertyName) =>
+        TryGetProperty(element, propertyName, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number)
+            ? number : null;
+
+    private static bool TryGetProperty(JsonElement element, string propertyName, out JsonElement value)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in element.EnumerateObject())
+            {
+                if (property.Name.Equals(propertyName, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = property.Value;
+                    return true;
+                }
+            }
+        }
+        value = default;
+        return false;
     }
 
     public async Task SaveAsync(AppSnapshot snapshot, CancellationToken cancellationToken = default)
@@ -203,6 +373,16 @@ public sealed class SecureProfileStore
     private async Task RestoreSnapshotAsync(AppSnapshot snapshot, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            await RestoreSnapshotUnderLockAsync(snapshot, cancellationToken);
+        }
+        finally { _gate.Release(); }
+    }
+
+    // Caller must hold _gate. Used by explicit backup restore and legacy DPAPI migration.
+    private async Task RestoreSnapshotUnderLockAsync(AppSnapshot snapshot, CancellationToken cancellationToken)
+    {
         var transaction = Path.Combine(DataDirectory, "restore.in-progress");
         var committed = Path.Combine(DataDirectory, "restore.committed");
         var keyNew = KeyPath + ".restore-new";
@@ -251,7 +431,6 @@ public sealed class SecureProfileStore
             CryptographicOperations.ZeroMemory(dataKey);
             if (plain is not null) CryptographicOperations.ZeroMemory(plain);
             if (cipher is not null) CryptographicOperations.ZeroMemory(cipher);
-            _gate.Release();
         }
     }
 

@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
@@ -746,7 +746,7 @@ public sealed partial class MainWindow : Window
         var keepAlive = settings.PingMode == "keepalive";
         var repeats = settings.PingMode is "double" or "keepalive" ? 2 : 1;
         var method = settings.PingMethod == "proxy_head" ? HttpMethod.Head : HttpMethod.Get;
-        using var handler = new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false };
+        using var handler = new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false };
         using var client = new HttpClient(handler) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
         long best = long.MaxValue;
         for (var index = 0; index < repeats; index++)
@@ -1026,7 +1026,7 @@ public sealed partial class MainWindow : Window
                 titleStack.Children.Add(Nx.Label(subscription.Name + (subscription.Pinned ? "  ★" : ""), 14, Nx.Text, FontWeight.SemiBold, maxLines: 1, ellipsis: true));
                 var intervalLabel = subscription.CustomRefreshIntervalMinutes is > 0
                     ? $"интервал {subscription.CustomRefreshIntervalMinutes} мин"
-                    : $"общий интервал {Math.Max(30, _snapshot.Settings.SubscriptionRefreshIntervalMinutes)} мин";
+                    : $"общий интервал {Math.Max(15, _snapshot.Settings.SubscriptionRefreshIntervalMinutes)} мин";
                 var checkedCount = ownedAll.Count(n => n.LastLatencyMs is > 0 || n.LastProbeAt is not null);
                 titleStack.Children.Add(Nx.Label($"{ownedAll.Count} конфигураций · {(subscription.Enabled ? "активна" : "отключена")} · {checkedCount}/{ownedAll.Count} проверено · {intervalLabel}", 10, Nx.Muted, wrap: true));
                 titleStack.Children.Add(Nx.Label($"Обновлено {subscription.UpdatedAt.ToLocalTime():dd.MM.yyyy HH:mm} · {(subscription.HideServers ? "серверы скрыты" : "серверы видны")}", 10, Nx.Muted));
@@ -1037,6 +1037,7 @@ public sealed partial class MainWindow : Window
                 {
                     subscription.Enabled = !subscription.Enabled;
                     await SaveSnapshotAsync();
+                    await SyncSubscriptionTaskScheduleAsync();
                     RenderCurrentPage();
                 }, subscription.Enabled, compact: true));
                 topActions.Children.Add(ActionButton(subscription.Pinned ? "★" : "☆", async () =>
@@ -1444,27 +1445,31 @@ public sealed partial class MainWindow : Window
         _pageHost.Children.Add(Nx.Label("DNS-провайдер выбирается так же, как в Android: Cloudflare, Google или Quad9. DNS применяется при следующем запуске или переподключении туннеля.", 10, Nx.Muted, wrap: true));
 
         var selectedProcesses = RuleEditor("Только выбранные процессы (.exe)", _snapshot.Settings.SelectedPackages);
-        var selectExe = ActionButton("Выбрать .exe…", async () =>
+        selectedProcesses.Input.MinHeight = 104;
+        selectedProcesses.Input.AcceptsReturn = true;
+        var selectApps = ActionButton("Выбрать приложения Windows…", async () =>
         {
-            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = "Выбрать приложения Windows (.exe)",
-                AllowMultiple = true,
-                FileTypeFilter = [new FilePickerFileType("Исполняемые файлы Windows") { Patterns = ["*.exe"] }]
-            });
-            if (files.Count == 0) return;
-            var existing = ParseLines(selectedProcesses.Input.Text).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var file in files)
-            {
-                var name = Path.GetFileName(file.Path.LocalPath);
-                if (!string.IsNullOrWhiteSpace(name)) existing.Add(name);
-            }
-            selectedProcesses.Input.Text = string.Join(Environment.NewLine, existing.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
-        }, false);
+            var existing = ParseLines(selectedProcesses.Input.Text)
+                .Select(Path.GetFileName)
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var chosen = await ShowWindowsProcessPickerAsync(existing);
+            if (chosen is null) return;
+            selectedProcesses.Input.Text = string.Join(Environment.NewLine, chosen.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+        }, true);
+        var clearApps = ActionButton("Очистить", () => selectedProcesses.Input.Text = "", false, compact: true);
         if (_snapshot.Settings.RoutingMode is "include" or "exclude")
         {
-            var appSelection = new StackPanel { Spacing = 8, Children = { selectedProcesses.Card, selectExe,
-                Nx.Label("Выбор приложений Windows использует .exe-файлы. В отличие от Android, package name и системный список Android-приложений здесь неприменимы.", 10, Nx.Muted, wrap: true) } };
+            var appActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            appActions.Children.Add(selectApps);
+            appActions.Children.Add(clearApps);
+            var appSelection = new StackPanel { Spacing = 8, Children =
+            {
+                Nx.Label($"Выбрано процессов: {ParseLines(selectedProcesses.Input.Text).Count}", 12, Nx.Cyan, FontWeight.SemiBold),
+                appActions,
+                selectedProcesses.Card,
+                Nx.Label("Каталог объединяет видимые запущенные приложения и ярлыки меню «Пуск». В правила передаётся имя .exe; приложения Microsoft Store без отдельного исполняемого файла могут не отображаться.", 10, Nx.Muted, wrap: true)
+            } };
             _pageHost.Children.Add(Card(appSelection));
             if (_snapshot.Settings.RoutingMode == "include" && ParseLines(selectedProcesses.Input.Text).Count == 0)
                 _pageHost.Children.Add(Nx.Card(Nx.Label("Выберите хотя бы один .exe, иначе режим «Только выбранные» не направит трафик через VPN.", 11, Nx.Amber, wrap: true), borderColor: Nx.A(Nx.Amber, 0.4)));
@@ -1508,6 +1513,125 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception ex) { await ShowMessageAsync("Некорректные правила", ex.Message); }
         }, true));
+    }
+
+    private async Task<HashSet<string>?> ShowWindowsProcessPickerAsync(IReadOnlySet<string> alreadySelected)
+    {
+        IReadOnlyList<WindowsProcessEntry> entries;
+        try
+        {
+            entries = await Task.Run(WindowsProcessCatalog.Enumerate);
+        }
+        catch (Exception ex)
+        {
+            StartupLog.Write("Не удалось получить каталог приложений Windows", ex);
+            await ShowMessageAsync("Выбор приложений", "Не удалось получить список процессов и ярлыков меню «Пуск»: " + ex.Message);
+            return null;
+        }
+
+        var selected = alreadySelected.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var dialog = new Window
+        {
+            Title = "Приложения Windows",
+            Width = 720,
+            Height = 760,
+            MinWidth = 540,
+            MinHeight = 520,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = Brush(Bg),
+            CanResize = true
+        };
+        var root = new StackPanel { Margin = new Thickness(18), Spacing = 10 };
+        root.Children.Add(Nx.Label("Выбор приложений", 20, Nx.Text, FontWeight.Bold));
+        var selectedCount = Nx.Label($"Выбрано: {selected.Count}", 12, Nx.Cyan, FontWeight.SemiBold);
+        root.Children.Add(selectedCount);
+
+        var search = new TextBox
+        {
+            PlaceholderText = "Поиск по названию или имени .exe…",
+            MinHeight = 40,
+            Padding = new Thickness(12, 8),
+            Background = Brush(SurfaceHigh),
+            Foreground = Brush(Ink),
+            BorderBrush = Brush(Line),
+            BorderThickness = new Thickness(1)
+        };
+        root.Children.Add(search);
+
+        var category = new ComboBox
+        {
+            ItemsSource = new[] { "Все приложения", "Запущенные", "Меню Пуск", "Установленные" },
+            SelectedIndex = 0,
+            MinHeight = 38,
+            Background = Brush(SurfaceHigh),
+            Foreground = Brush(Ink)
+        };
+        root.Children.Add(category);
+
+        var list = new StackPanel { Spacing = 6 };
+        var scroll = new ScrollViewer
+        {
+            Content = list,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            MinHeight = 260,
+            MaxHeight = 500
+        };
+        root.Children.Add(scroll);
+        root.Children.Add(Nx.Label("Каталог объединяет запущенные приложения, ярлыки меню «Пуск» и зарегистрированные Win32-программы. Правило sing-box использует имя .exe. UWP-приложения Microsoft Store без отдельного доступного .exe не поддерживаются этим типом правила.", 10, Nx.Muted, wrap: true));
+
+        void RenderEntries()
+        {
+            list.Children.Clear();
+            var query = search.Text?.Trim() ?? "";
+            var selectedCategory = category.SelectedIndex;
+            var filtered = entries.Where(entry =>
+                (selectedCategory == 0 || (selectedCategory == 1 && entry.Group == "Запущенные") || (selectedCategory == 2 && entry.Group == "Меню Пуск") || (selectedCategory == 3 && entry.Group == "Установленные")) &&
+                (query.Length == 0 || entry.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) || entry.ExecutableName.Contains(query, StringComparison.OrdinalIgnoreCase)))
+                .Take(500)
+                .ToList();
+
+            if (filtered.Count == 0)
+            {
+                list.Children.Add(Nx.Label(entries.Count == 0
+                    ? "Не найдено доступных Win32-приложений. Запустите нужное приложение или проверьте ярлыки меню «Пуск»."
+                    : "По этому запросу ничего не найдено.", 12, Nx.Muted, wrap: true));
+                return;
+            }
+
+            foreach (var entry in filtered)
+            {
+                var checkbox = new CheckBox
+                {
+                    Content = $"{entry.DisplayName}\n{entry.ExecutableName} · {entry.Group}",
+                    IsChecked = selected.Contains(entry.ExecutableName),
+                    Foreground = Brush(Ink),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Padding = new Thickness(8, 6)
+                };
+                checkbox.Click += (_, _) =>
+                {
+                    if (checkbox.IsChecked == true) selected.Add(entry.ExecutableName);
+                    else selected.Remove(entry.ExecutableName);
+                    selectedCount.Text = $"Выбрано: {selected.Count}";
+                };
+                list.Children.Add(Nx.Card(checkbox, padding: 4));
+            }
+            if (entries.Count > filtered.Count)
+                list.Children.Add(Nx.Label($"Показано {filtered.Count} из {entries.Count}. Уточните поиск, чтобы найти остальные приложения.", 10, Nx.Muted));
+        }
+
+        search.TextChanged += (_, _) => RenderEntries();
+        category.SelectionChanged += (_, _) => RenderEntries();
+        RenderEntries();
+
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8 };
+        buttons.Children.Add(ActionButton("Отмена", () => dialog.Close(false), false));
+        buttons.Children.Add(ActionButton("Применить", () => dialog.Close(true), true));
+        root.Children.Add(buttons);
+        dialog.Content = new ScrollViewer { Content = root, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var accepted = await dialog.ShowDialog<bool>(this);
+        return accepted ? selected : null;
     }
 
     private void BuildSettingsPage()
@@ -2262,7 +2386,7 @@ public sealed partial class MainWindow : Window
             case 0: await RefreshSubscriptionAsync(subscription); break;
             case 1: await ProbeSubscriptionAsync(subscription); break;
             case 2: await EditSubscriptionAsync(subscription); break;
-            case 3: subscription.Enabled = !subscription.Enabled; await SaveSnapshotAsync(); RenderCurrentPage(); break;
+            case 3: subscription.Enabled = !subscription.Enabled; await SaveSnapshotAsync(); await SyncSubscriptionTaskScheduleAsync(); RenderCurrentPage(); break;
             case 4: subscription.Pinned = !subscription.Pinned; await SaveSnapshotAsync(); RenderCurrentPage(); break;
             case 5: subscription.HideServers = !subscription.HideServers; await SaveSnapshotAsync(); RenderCurrentPage(); break;
             case 6: subscription.ShowOnHome = !subscription.ShowOnHome; await SaveSnapshotAsync(); RenderCurrentPage(); break;
@@ -2294,6 +2418,7 @@ public sealed partial class MainWindow : Window
         if (_snapshot.SelectedNodeId is not null && removedIds.Contains(_snapshot.SelectedNodeId))
             _snapshot.SelectedNodeId = _snapshot.Nodes.FirstOrDefault()?.Id;
         await SaveSnapshotAsync();
+        await SyncSubscriptionTaskScheduleAsync();
         RenderCurrentPage();
         await ShowMessageAsync("Подписка удалена", $"Удалено серверов: {removedIds.Count}.");
     }
@@ -2539,6 +2664,19 @@ public sealed partial class MainWindow : Window
         RenderCurrentPage();
     }
 
+    private async Task SyncSubscriptionTaskScheduleAsync()
+    {
+        try
+        {
+            await WindowsSubscriptionTaskScheduler.SyncAsync(_snapshot);
+        }
+        catch (Exception ex)
+        {
+            StartupLog.Write("Не удалось синхронизировать задачу фонового обновления подписок", ex);
+            _messageLine.Text = "Не удалось обновить задачу фонового обновления: " + ex.Message;
+        }
+    }
+
     private async Task AddSubscriptionDialogAsync()
     {
         var url = await PromptAsync("Добавить подписку", "https://example.com/subscription");
@@ -2566,6 +2704,7 @@ public sealed partial class MainWindow : Window
             _snapshot.Subscriptions.Add(sub);
             _snapshot.SelectedNodeId ??= nodes[0].Id;
             await SaveSnapshotAsync();
+            await SyncSubscriptionTaskScheduleAsync();
             _messageLine.Text = $"Подписка {name}: импортировано {nodes.Count} серверов.";
             await ShowMessageAsync("Подписка добавлена", $"Получено серверов: {nodes.Count}.");
             Navigate("servers");
@@ -2678,7 +2817,7 @@ public sealed partial class MainWindow : Window
             var now = DateTimeOffset.UtcNow;
             foreach (var sub in _snapshot.Subscriptions.Where(x => x.Enabled).ToList())
             {
-                var minutes = Math.Clamp(sub.CustomRefreshIntervalMinutes ?? _snapshot.Settings.SubscriptionRefreshIntervalMinutes, 30, 43800);
+                var minutes = Math.Clamp(sub.CustomRefreshIntervalMinutes ?? _snapshot.Settings.SubscriptionRefreshIntervalMinutes, 15, 43800);
                 if (now - sub.UpdatedAt < TimeSpan.FromMinutes(minutes)) continue;
                 if (_subscriptionRetryAfter.TryGetValue(sub.Id, out var retryAt) && now < retryAt) continue;
                 try
@@ -2736,7 +2875,7 @@ public sealed partial class MainWindow : Window
         panel.Children.Add(Nx.Label("HTTPS URL", 11, Nx.Muted)); panel.Children.Add(url);
         panel.Children.Add(Nx.Label("Описание", 11, Nx.Muted)); panel.Children.Add(description);
         panel.Children.Add(Nx.Label("Ссылка поддержки", 11, Nx.Muted)); panel.Children.Add(support);
-        panel.Children.Add(Nx.Label("Индивидуальный интервал обновления, минут (30–43800)", 11, Nx.Muted)); panel.Children.Add(interval);
+        panel.Children.Add(Nx.Label("Индивидуальный интервал обновления, минут (15–43800)", 11, Nx.Muted)); panel.Children.Add(interval);
         panel.Children.Add(enabled); panel.Children.Add(pinned); panel.Children.Add(hide); panel.Children.Add(showHome); panel.Children.Add(keepExpanded);
         panel.Children.Add(insecure); panel.Children.Add(hwid); panel.Children.Add(error);
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8 };
@@ -2758,8 +2897,8 @@ public sealed partial class MainWindow : Window
             int? parsedInterval = null;
             if (customInterval.Length > 0)
             {
-                if (!int.TryParse(customInterval, out var parsed) || parsed is < 30 or > 43800)
-                { error.Text = "Интервал должен быть числом от 30 до 43800 минут."; return; }
+                if (!int.TryParse(customInterval, out var parsed) || parsed is < 15 or > 43800)
+                { error.Text = "Интервал должен быть числом от 15 до 43800 минут."; return; }
                 parsedInterval = parsed;
             }
             var duplicate = _snapshot.Subscriptions.FirstOrDefault(x => x.Id != subscription.Id && x.Url.TrimEnd('/').Equals(validUrl.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
@@ -2784,6 +2923,7 @@ public sealed partial class MainWindow : Window
         if (!saved) return;
         var urlChanged = !string.Equals(originalUrl.TrimEnd('/'), subscription.Url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
         await SaveSnapshotAsync();
+        await SyncSubscriptionTaskScheduleAsync();
         _subscriptionRetryAfter.Remove(subscription.Id);
         RenderCurrentPage();
         if (urlChanged && subscription.Enabled)
@@ -2877,14 +3017,14 @@ public sealed partial class MainWindow : Window
     {
         var settings = _snapshot.Settings;
         var autoLaunch = new CheckBox { Content = "Обновлять подписки при запуске", IsChecked = settings.AutoRefreshOnLaunch, Foreground = Brush(Ink) };
-        var autoSchedule = new CheckBox { Content = "Автообновление по расписанию (пока Tornex открыт)", IsChecked = settings.AutoRefreshSubscriptions, Foreground = Brush(Ink) };
+        var autoSchedule = new CheckBox { Content = "Автообновление по расписанию (в том числе после закрытия окна)", IsChecked = settings.AutoRefreshSubscriptions, Foreground = Brush(Ink) };
         var notify = new CheckBox { Content = "Показывать сообщение об успешном обновлении", IsChecked = settings.NotifyOnSubscriptionUpdate, Foreground = Brush(Ink) };
         var hwid = new CheckBox { Content = "Отправлять HWID в Cookie", IsChecked = settings.SendHwidInCookie, Foreground = Brush(Ink) };
         var allowTls = new CheckBox { Content = "Разрешать недоверенные TLS-сертификаты", IsChecked = settings.AllowInsecureSubscriptionCertificates, Foreground = Brush(Ink) };
         var interval = SettingsInput(Math.Clamp(settings.SubscriptionRefreshIntervalMinutes / 60, 1, 730).ToString(), "24");
         var timeout = SettingsInput(settings.SubscriptionTimeoutSeconds.ToString(), "15");
         var agent = SettingsInput(settings.SubscriptionUserAgent, "TornexVPN/1.1.1 Windows");
-        var warning = Nx.Label("Автообновление по расписанию работает только при открытом процессе Tornex. Индивидуальный интервал подписки имеет приоритет над общим.", 10, Nx.Muted, wrap: true);
+        var warning = Nx.Label("Windows Task Scheduler запускает скрытую проверку каждые 15 минут даже после закрытия окна. Обновляются только подписки, чей индивидуальный или общий интервал уже истёк; задача выполняется в сеансе вошедшего пользователя и пропускается, если Tornex уже открыт.", 10, Nx.Muted, wrap: true);
         var error = Nx.Label("", 11, Nx.Red, wrap: true);
         var panel = new StackPanel { Margin = new Thickness(20), Spacing = 10 };
         panel.Children.Add(Nx.Label("Настройки подписок", 18, Nx.Text, FontWeight.Bold));
@@ -2910,6 +3050,18 @@ public sealed partial class MainWindow : Window
             settings.SubscriptionUserAgent = string.IsNullOrWhiteSpace(agent.Text) ? "TornexVPN/1.1.1 Windows" : agent.Text.Trim().Replace("\r", " ").Replace("\n", " ");
             _lastAutoRefreshCheckUtc = DateTimeOffset.MinValue;
             await SaveSnapshotAsync();
+            try
+            {
+                await WindowsSubscriptionTaskScheduler.SyncAsync(_snapshot);
+                _messageLine.Text = settings.AutoRefreshSubscriptions
+                    ? "Фоновое обновление зарегистрировано в Планировщике заданий Windows."
+                    : "Фоновое обновление отключено.";
+            }
+            catch (Exception ex)
+            {
+                StartupLog.Write("Не удалось обновить задачу Windows Task Scheduler", ex);
+                error.Text = "Не удалось зарегистрировать фоновое обновление: " + ex.Message;
+            }
             dialog.Close(true);
         }, true));
         panel.Children.Add(buttons);
@@ -3031,7 +3183,9 @@ public sealed partial class MainWindow : Window
             !_snapshot.Nodes.Any(node => node.SubscriptionId == sub.Id || sub.NodeIds.Contains(node.Id)));
         foreach (var id in ids) _probeSummaries.Remove(id);
         if (_snapshot.SelectedNodeId is not null && ids.Contains(_snapshot.SelectedNodeId)) _snapshot.SelectedNodeId = _snapshot.Nodes.FirstOrDefault()?.Id;
-        await SaveSnapshotAsync(); RenderCurrentPage();
+        await SaveSnapshotAsync();
+        await SyncSubscriptionTaskScheduleAsync();
+        RenderCurrentPage();
         await ShowMessageAsync("Удаление завершено", $"Удалено серверов: {failed.Count}.");
     }
 
@@ -3098,7 +3252,9 @@ public sealed partial class MainWindow : Window
         if (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting)
             await _engine.DisconnectAsync();
         _snapshot.Nodes.Clear(); _snapshot.Subscriptions.Clear(); _snapshot.SelectedNodeId = null; _probeSummaries.Clear();
-        await SaveSnapshotAsync(); RenderCurrentPage();
+        await SaveSnapshotAsync();
+        await SyncSubscriptionTaskScheduleAsync();
+        RenderCurrentPage();
     }
 
     private async Task LoadTrafficHistoryAsync()
@@ -3267,63 +3423,185 @@ public sealed partial class MainWindow : Window
 
     private async Task AutoSelectServerAsync()
     {
-        if (_autoSelectRunning) return;
-        if (_snapshot.Nodes.Count == 0) { await ShowMessageAsync("Нет серверов", "Сначала импортируйте профили."); return; }
-        if (_snapshot.Settings.PingMethod is "proxy_get" or "proxy_head")
+        if (_autoSelectRunning || _bulkProbeRunning || _probeRunning) return;
+
+        var candidates = _snapshot.Nodes.Where(node =>
         {
-            await ShowMessageAsync("Автовыбор сервера", "Proxy GET/HEAD измеряет активный туннель, а не отдельные узлы. Для автовыбора выберите TCP или ICMP в настройках проверки.");
+            var owner = _snapshot.Subscriptions.FirstOrDefault(sub => sub.Id == node.SubscriptionId)
+                ?? _snapshot.Subscriptions.FirstOrDefault(sub => sub.NodeIds.Contains(node.Id));
+            return owner is null || owner.Enabled;
+        }).DistinctBy(node => node.Id).ToList();
+
+        if (candidates.Count == 0)
+        {
+            await ShowMessageAsync("Нет доступных серверов", "Добавьте сервер или включите хотя бы одну подписку.");
             return;
         }
-        if (!_snapshot.Settings.AutoPingServers)
-        {
-            var first = _snapshot.Nodes.OrderByDescending(x => x.Favorite).ThenBy(x => x.Name).First();
-            _snapshot.SelectedNodeId = first.Id;
-            await SaveSnapshotAsync();
-            await ShowMessageAsync("Сервер выбран", $"{first.Name}\nАвтоматическая проверка отключена в настройках.");
-            RenderCurrentPage();
-            return;
-        }
-        var candidates = _snapshot.Nodes.Take(60).ToList();
-        _autoSelectRunning = true; _autoSelectProgress = 0; _autoSelectTotal = candidates.Count;
+
+        var previousSelectedId = _snapshot.SelectedNodeId;
+        var wasConnected = _engine.Status.State is TunnelState.Running or TunnelState.Reconnecting;
+        var previousNode = previousSelectedId is null ? null : _snapshot.Nodes.FirstOrDefault(x => x.Id == previousSelectedId);
+        _autoSelectRunning = true;
+        _autoSelectProgress = 0;
+        _autoSelectTotal = candidates.Count;
         RenderCurrentPage();
-        var results = new List<(NodeProfile Node, long Ms)>();
+
+        NodeProfile? selected = null;
+        long selectedRtt = 0;
+        Exception? lastFailure = null;
         try
         {
-            foreach (var batch in candidates.Chunk(6))
+            // Android sorts by previous endpoint measurements, validates each candidate,
+            // then tests candidates through a real temporary VPN tunnel in small batches.
+            var compatible = new List<NodeProfile>(candidates.Count);
+            foreach (var node in candidates)
             {
-                _autoSelectProgress += batch.Length;
-                RenderCurrentPage();
-                var batchResults = await Task.WhenAll(batch.Select(async node =>
+                try
                 {
-                    var result = await ProbeNodeAsync(node, _snapshot.Settings);
-                    return (Node: node, Result: result);
-                }));
-                foreach (var item in batchResults)
+                    _ = SingBoxConfigFactory.Build(node, _snapshot.Settings);
+                    compatible.Add(node);
+                }
+                catch (Exception ex)
                 {
-                    item.Node.LastLatencyMs = item.Result.Milliseconds;
-                    item.Node.LastProbeStatus = item.Result.Summary;
-                    item.Node.LastProbeAt = DateTimeOffset.UtcNow;
-                    _probeSummaries[item.Node.Id] = item.Result.Summary;
-                    if (item.Result.Milliseconds is > 0) results.Add((item.Node, item.Result.Milliseconds.Value));
+                    _probeSummaries[node.Id] = "Конфигурация не поддерживается: " + ex.Message;
                 }
             }
-        }
-        finally { _autoSelectRunning = false; }
-        var fastest = results.OrderBy(x => x.Ms).FirstOrDefault();
-        if (fastest.Node is null)
-        {
-            var methodLabel = _snapshot.Settings.PingMethod.Equals("icmp", StringComparison.OrdinalIgnoreCase) ? "ICMP" : "TCP";
-            await ShowMessageAsync("Автовыбор", $"Не удалось получить успешный {methodLabel}-ответ ни от одного сервера. Для UDP-протоколов при TCP-методе выполняется только DNS-проверка.");
-        }
-        else
-        {
-            _snapshot.SelectedNodeId = fastest.Node.Id;
-            _probePingMs = fastest.Ms;
+
+            if (compatible.Count == 0)
+                throw new InvalidOperationException("Среди активных серверов нет конфигураций, совместимых с текущим sing-box.");
+
+            var ordered = compatible
+                .OrderBy(node => node.LastLatencyMs ?? long.MaxValue)
+                .ThenByDescending(node => node.Favorite)
+                .ThenBy(node => node.Name, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+            _autoSelectTotal = ordered.Count;
+
+            if (_engine.Status.State is not TunnelState.Disconnected)
+                await _engine.DisconnectAsync();
+
+            foreach (var batch in ordered.Chunk(8))
+            {
+                var batchResults = new List<(NodeProfile Node, long Rtt)>();
+                foreach (var node in batch)
+                {
+                    _autoSelectProgress++;
+                    _probeSummaries[node.Id] = "Проверяем реальный VPN-туннель…";
+                    RenderCurrentPage();
+                    try
+                    {
+                        await _engine.ConnectAsync(node, _snapshot.Settings);
+                        if (_engine.Status.State != TunnelState.Running)
+                            throw new InvalidOperationException(_engine.Status.Message);
+
+                        var rtt = await ProbeTunnelWithFallbackAsync(_snapshot.Settings, CancellationToken.None);
+                        node.LastLatencyMs = rtt;
+                        node.LastProbeAt = DateTimeOffset.UtcNow;
+                        node.LastProbeStatus = $"HTTPS через VPN: {rtt} мс";
+                        _probeSummaries[node.Id] = node.LastProbeStatus;
+                        batchResults.Add((node, rtt));
+                    }
+                    catch (Exception ex)
+                    {
+                        lastFailure = ex;
+                        _probeSummaries[node.Id] = "VPN не прошёл проверку: " + ex.Message;
+                        node.LastProbeAt = DateTimeOffset.UtcNow;
+                        node.LastProbeStatus = _probeSummaries[node.Id];
+                    }
+                    finally
+                    {
+                        try { await _engine.DisconnectAsync(); }
+                        catch (Exception stopError) { throw new InvalidOperationException("Не удалось подтвердить остановку пробного VPN. Автовыбор прерван.", stopError); }
+                    }
+                }
+
+                // Match Android: test up to eight candidates ordered by known endpoint RTT,
+                // then pick the lowest HTTPS RTT from the first batch with a working tunnel.
+                if (batchResults.Count > 0)
+                {
+                    var best = batchResults.OrderBy(x => x.Rtt).First();
+                    selected = best.Node;
+                    selectedRtt = best.Rtt;
+                    break;
+                }
+            }
+
+            if (selected is null)
+                throw new InvalidOperationException("Ни один сервер не прошёл запуск VPN и HTTPS-проверку через туннель. " + (lastFailure?.Message ?? "Нет успешного HTTPS-ответа."));
+
+            // Leave the chosen node connected, and verify it once more after the final start.
+            await _engine.ConnectAsync(selected, _snapshot.Settings);
+            if (_engine.Status.State != TunnelState.Running)
+                throw new InvalidOperationException("Выбранный сервер не смог повторно запустить VPN-туннель.");
+            selectedRtt = await ProbeTunnelWithFallbackAsync(_snapshot.Settings, CancellationToken.None);
+            _snapshot.SelectedNodeId = selected.Id;
+            _probePingMs = selectedRtt;
+            selected.LastLatencyMs = selectedRtt;
+            selected.LastProbeAt = DateTimeOffset.UtcNow;
+            selected.LastProbeStatus = $"HTTPS через VPN: {selectedRtt} мс";
             await SaveSnapshotAsync();
-            var methodLabel = _snapshot.Settings.PingMethod.Equals("icmp", StringComparison.OrdinalIgnoreCase) ? "ICMP" : "TCP";
-            await ShowMessageAsync("Сервер выбран", $"{fastest.Node.Name}\n{methodLabel}: {fastest.Ms} мс\n\nЭто проверка доступности узла, а не измерение скорости VPN-трафика.");
+            await ShowMessageAsync("Рабочий сервер найден", $"{selected.Name}\nHTTPS через активный VPN: {selectedRtt} мс.\n\nТуннель оставлен подключённым.");
         }
-        RenderCurrentPage();
+        catch (Exception ex)
+        {
+            StartupLog.Write("Автовыбор сервера через пробные VPN-туннели завершился ошибкой", ex);
+            try { await _engine.DisconnectAsync(); } catch (Exception stopError) { StartupLog.Write("Не удалось остановить пробный VPN после ошибки автовыбора", stopError); }
+
+            _snapshot.SelectedNodeId = previousSelectedId;
+            await SaveSnapshotAsync();
+            if (wasConnected && previousNode is not null)
+            {
+                try
+                {
+                    await _engine.ConnectAsync(previousNode, _snapshot.Settings);
+                    await ShowMessageAsync("Автовыбор не выполнен", ex.Message + "\n\nПредыдущее VPN-подключение восстановлено.");
+                }
+                catch (Exception restoreError)
+                {
+                    StartupLog.Write("Не удалось восстановить предыдущее VPN-подключение после неудачного автовыбора", restoreError);
+                    await ShowMessageAsync("Автовыбор не выполнен", ex.Message + "\n\nНе удалось восстановить предыдущее подключение: " + restoreError.Message);
+                }
+            }
+            else
+            {
+                await ShowMessageAsync("Автовыбор не выполнен", ex.Message);
+            }
+        }
+        finally
+        {
+            _autoSelectRunning = false;
+            RenderCurrentPage();
+        }
+    }
+
+    private static async Task<long> ProbeTunnelWithFallbackAsync(AppSettings settings, CancellationToken cancellationToken)
+    {
+        var urls = new[]
+        {
+            settings.PingTestUrl,
+            "https://www.gstatic.com/generate_204",
+            "https://connectivitycheck.gstatic.com/generate_204",
+            "https://www.cloudflare.com/cdn-cgi/trace"
+        }.Where(url => !string.IsNullOrWhiteSpace(url)).Distinct(StringComparer.OrdinalIgnoreCase);
+
+        Exception? lastError = null;
+        foreach (var url in urls)
+        {
+            var probeSettings = settings.Clone();
+            probeSettings.PingTestUrl = url;
+            probeSettings.PingMethod = settings.PingMethod == "proxy_head" ? "proxy_head" : "proxy_get";
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(settings.PingTimeoutSeconds, 3, 10)));
+                return await ProbeCurrentTunnelHttpAsync(probeSettings, timeout.Token);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                lastError = ex;
+            }
+        }
+        throw new HttpRequestException("Не удалось получить HTTPS-ответ через активный VPN-туннель по резервным адресам.", lastError);
     }
 
     private async Task ExportSelectedConfigAsync()

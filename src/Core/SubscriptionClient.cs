@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Security;
 using System.Text;
 
 namespace TornexVPN.Desktop.Core;
@@ -17,27 +18,45 @@ public sealed class SubscriptionClient
     // Match the Android client's 1.5 MiB subscription response limit.
     private const int MaxResponseBytes = 1_500_000;
     private const int MaxRedirects = 3;
-    private readonly HttpClient _client = new(new HttpClientHandler
-    {
-        AllowAutoRedirect = false,
-        AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
-    });
-
-    public async Task<SubscriptionFetchResult> FetchAsync(string sourceUrl, int timeoutSeconds = 15, CancellationToken cancellationToken = default)
+    public async Task<SubscriptionFetchResult> FetchAsync(
+        string sourceUrl,
+        int timeoutSeconds = 15,
+        CancellationToken cancellationToken = default,
+        string? userAgent = null,
+        string? cookie = null,
+        bool allowInsecureTls = false)
     {
         if (!Uri.TryCreate(sourceUrl.Trim(), UriKind.Absolute, out var current) ||
             current.Scheme != Uri.UriSchemeHttps || string.IsNullOrWhiteSpace(current.Host) ||
             !string.IsNullOrEmpty(current.UserInfo))
             throw new FormatException("Подписка должна использовать HTTPS и не содержать логин или пароль в URL.");
 
+        using var handler = new HttpClientHandler
+        {
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+            // Insecure TLS is an explicit per-subscription opt-in and remains off by default.
+            ServerCertificateCustomValidationCallback = (_, _, _, errors) =>
+                allowInsecureTls || errors == SslPolicyErrors.None
+        };
+        using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        var originalCookieOrigin = current.GetLeftPart(UriPartial.Authority);
+        var safeUserAgent = string.IsNullOrWhiteSpace(userAgent)
+            ? "TornexVPN/1.1.1 Windows"
+            : userAgent.Replace("\r", " ").Replace("\n", " ").Trim();
+
         for (var redirect = 0; redirect <= MaxRedirects; redirect++)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 5, 60)));
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
-            request.Headers.UserAgent.ParseAdd("TornexVPN/1.1.1 Windows");
+            request.Headers.TryAddWithoutValidation("User-Agent", safeUserAgent);
             request.Headers.Accept.ParseAdd("text/plain, application/json, */*");
-            using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            // Never forward HWID cookies to a different origin after a redirect.
+            if (!string.IsNullOrWhiteSpace(cookie) &&
+                string.Equals(current.GetLeftPart(UriPartial.Authority), originalCookieOrigin, StringComparison.OrdinalIgnoreCase))
+                request.Headers.TryAddWithoutValidation("Cookie", cookie.Replace("\r", "").Replace("\n", ""));
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if ((int)response.StatusCode is >= 300 and < 400)
             {
                 if (redirect == MaxRedirects || response.Headers.Location is null)

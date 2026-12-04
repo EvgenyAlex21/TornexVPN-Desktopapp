@@ -1,6 +1,7 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Avalonia;
+using TornexVPN.Desktop.Core;
 
 namespace TornexVPN.Desktop;
 
@@ -9,6 +10,22 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (args.Any(argument => argument.Equals("--background-refresh", StringComparison.OrdinalIgnoreCase)))
+        {
+            try
+            {
+                StartupLog.Write("Запуск фонового обновления подписок без графического интерфейса.");
+                SubscriptionBackgroundRefreshRunner.RunAsync().GetAwaiter().GetResult();
+                return;
+            }
+            catch (Exception ex)
+            {
+                StartupLog.Write("Фоновое обновление подписок завершилось ошибкой", ex);
+                Environment.ExitCode = 1;
+                return;
+            }
+        }
+
         try
         {
             AppDomain.CurrentDomain.UnhandledException += (_, e) =>
