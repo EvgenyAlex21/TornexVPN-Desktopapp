@@ -1,0 +1,10 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="TornexVPN.Desktop.MainWindow"
+        Title="Tornex VPN"
+        Width="1280" Height="820"
+        MinWidth="980" MinHeight="680"
+        WindowStartupLocation="CenterScreen"
+        Background="#07080D">
+  <Grid />
+</Window>
