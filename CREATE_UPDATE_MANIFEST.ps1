@@ -4,8 +4,8 @@ param(
     [string]$SetupUrl,
 
     [string]$OutputPath = (Join-Path $PSScriptRoot 'dist\update.json'),
-    [string]$Version = '2.0.0',
-    [string]$ReleaseNotes = 'Tornex VPN Windows 2.0.0'
+    [string]$Version = '2.0.1',
+    [string]$ReleaseNotes = 'Tornex VPN Windows 2.0.1'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,7 +14,7 @@ if (-not [Uri]::TryCreate($SetupUrl, [UriKind]::Absolute, [ref]$parsedSetupUri) 
     throw 'SetupUrl должен быть абсолютным HTTPS URL.'
 }
 
-$setupPath = Join-Path $PSScriptRoot 'dist\TornexVPN-Setup-2.0.0.exe'
+$setupPath = Join-Path $PSScriptRoot 'dist\TornexVPN-Setup-2.0.1.exe'
 if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf)) {
     throw "Не найден установщик: $setupPath. Сначала выполните BUILD_INSTALLER.ps1."
 }
