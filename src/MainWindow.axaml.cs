@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
@@ -391,7 +391,13 @@ public sealed partial class MainWindow : Window
     {
         var index = Array.FindIndex(NavItems, x => x.Id == _page);
         var items = NavItems.Select(x => new Nx.NavItem(x.Label, x.Icon)).ToList();
-        Action<int> select = i => Navigate(NavItems[i].Id);
+        // Не перестраиваем визуальное дерево прямо внутри Button.Click.
+        // Отложенный переход исключает удаление кнопки, пока Avalonia ещё обрабатывает её событие.
+        Action<int> select = i =>
+        {
+            if (i < 0 || i >= NavItems.Length) return;
+            RequestNavigate(NavItems[i].Id);
+        };
         _navContainer.Child = _portraitLayout
             ? Nx.BottomNav(items, Math.Max(0, index), select)
             : Nx.SideNav(items, Math.Max(0, index), select);
@@ -414,28 +420,57 @@ public sealed partial class MainWindow : Window
         return null;
     }
 
+    private void RequestNavigate(string page)
+    {
+        StartupLog.Write($"Навигация запрошена: '{page}'. Переход будет выполнен после завершения текущего события ввода.");
+        Dispatcher.UIThread.Post(() =>
+        {
+            try
+            {
+                Navigate(page);
+            }
+            catch (Exception ex)
+            {
+                // Последний рубеж: ошибка навигации не должна молча завершать приложение.
+                StartupLog.Write($"Критическая ошибка при переходе в раздел '{page}'.", ex);
+                try
+                {
+                    _messageLine.Text = $"Не удалось открыть раздел «{page}»: {ex.Message}";
+                    if (_legacyView is not null) _contentHost.Child = _legacyView;
+                }
+                catch (Exception recoveryEx)
+                {
+                    StartupLog.Write("Не удалось восстановить содержимое окна после ошибки навигации.", recoveryEx);
+                }
+            }
+        }, DispatcherPriority.Background);
+    }
+
     private void Navigate(string page)
     {
         StartupLog.Write($"Navigate: начало построения раздела '{page}'.");
         _page = page;
-        ApplyThemeFromSettings();
-        RebuildNav();
-        var accent = _engineStatus.State switch
-        {
-            TunnelState.Running => Nx.Green,
-            TunnelState.Starting or TunnelState.Reconnecting => Nx.Amber,
-            TunnelState.Failed => Nx.Red,
-            _ => Nx.Violet
-        };
-        _contentHost.Background = Nx.AccentWash(accent);
         try
         {
+            // Весь переход — включая смену темы и перестроение меню — находится под защитой.
+            ApplyThemeFromSettings();
+            var accent = _engineStatus.State switch
+            {
+                TunnelState.Running => Nx.Green,
+                TunnelState.Starting or TunnelState.Reconnecting => Nx.Amber,
+                TunnelState.Failed => Nx.Red,
+                _ => Nx.Violet
+            };
+            _contentHost.Background = Nx.AccentWash(accent);
+
             if (page == "home")
             {
                 // В Android главный экран становится компактным в альбомной ориентации.
                 _homeCompact = !_portraitLayout;
-                _home = new NxHome(CreateHomeContext());
-                _contentHost.Child = _home.Build();
+                var nextHome = new NxHome(CreateHomeContext());
+                var nextView = nextHome.Build();
+                _home = nextHome;
+                _contentHost.Child = nextView;
             }
             else
             {
@@ -451,17 +486,42 @@ public sealed partial class MainWindow : Window
                 }
                 _contentHost.Child = _legacyView;
             }
+
+            // Обновляем выбранный пункт после успешного построения экрана.
+            RebuildNav();
             StartupLog.Write($"Navigate: раздел '{page}' построен.");
         }
         catch (Exception ex)
         {
             StartupLog.Write($"Ошибка построения раздела '{page}'", ex);
             _home = null;
-            _pageHost.Children.Clear();
-            _pageHost.Children.Add(Nx.Label("Не удалось открыть раздел", 21, Nx.Red, FontWeight.Bold, wrap: true));
-            _pageHost.Children.Add(Nx.Label($"Раздел: {page}\n{ex.Message}", 13, Nx.Text, wrap: true));
-            _pageHost.Children.Add(ActionButton("Повторить", () => Navigate(page), true));
-            _contentHost.Child = _legacyView;
+            try
+            {
+                _pageHost.Children.Clear();
+                _pageHost.Children.Add(Nx.Label("Не удалось открыть раздел", 21, Nx.Red, FontWeight.Bold, wrap: true));
+                _pageHost.Children.Add(Nx.Label($"Раздел: {page}\n{ex.GetType().Name}: {ex.Message}", 13, Nx.Text, wrap: true));
+                _pageHost.Children.Add(ActionButton("Повторить", () => RequestNavigate(page), true));
+                if (_legacyView is not null) _contentHost.Child = _legacyView;
+                RebuildNav();
+            }
+            catch (Exception recoveryEx)
+            {
+                StartupLog.Write($"Не удалось показать экран ошибки раздела '{page}'.", recoveryEx);
+                _contentHost.Child = new Border
+                {
+                    Padding = new Thickness(24),
+                    Background = Nx.B(Nx.Surface),
+                    Child = new StackPanel
+                    {
+                        Spacing = 10,
+                        Children =
+                        {
+                            Nx.Label("Ошибка открытия раздела", 20, Nx.Red, FontWeight.Bold, wrap: true),
+                            Nx.Label($"{page}: {ex.Message}\nДополнительная ошибка: {recoveryEx.Message}", 12, Nx.Text, wrap: true)
+                        }
+                    }
+                };
+            }
         }
     }
 
@@ -490,9 +550,9 @@ public sealed partial class MainWindow : Window
             OnAutoSelect = () => _ = AutoSelectServerAsync(),
             OnImport = () => _ = ImportFromClipboardAsync(),
             OnImportFile = () => _ = ImportFromFileAsync(),
-            OnOpenServers = () => Navigate("servers"),
-            OnOpenSelectedServer = _ => Navigate("servers"),
-            OnOpenSubscription = _ => Navigate("servers"),
+            OnOpenServers = () => RequestNavigate("servers"),
+            OnOpenSelectedServer = _ => RequestNavigate("servers"),
+            OnOpenSubscription = _ => RequestNavigate("servers"),
             OnProbeSelected = () => _ = ProbeSelectedAsync(),
             OnExportSelected = () => _ = ExportSelectedConfigAsync()
         };

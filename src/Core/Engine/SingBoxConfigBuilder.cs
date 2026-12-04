@@ -362,12 +362,13 @@ public static class SingBoxConfigBuilder
 
     private static JsonObject ApplyRoutingToCustomConfig(JsonObject config, AppSettings settings, BuildOptions options)
     {
-        var outbounds = config.Arr("outbounds");
-        J.Require(outbounds != null && outbounds.Count > 0 && outbounds.Objects().Any(x => x.Has("type")),
+        var outbounds = config.Arr("outbounds")
+            ?? throw new FormatException("Для запуска требуется sing-box JSON с массивом outbounds; Xray JSON должен пройти конвертацию в поддерживаемый формат");
+        J.Require(outbounds.Count > 0 && outbounds.Objects().Any(x => x.Has("type")),
             "Для запуска требуется sing-box JSON с массивом outbounds и полями type; Xray JSON должен пройти конвертацию в поддерживаемый формат");
 
         // Сгенерированные правила ссылаются на direct/block; в пользовательском JSON их может не быть.
-        if (!outbounds!.Objects().Any(x => x.Str("tag") == "direct")) outbounds.Add(new JsonObject().Put("type", "direct").Put("tag", "direct"));
+        if (!outbounds.Objects().Any(x => x.Str("tag") == "direct")) outbounds.Add(new JsonObject().Put("type", "direct").Put("tag", "direct"));
         if (!outbounds.Objects().Any(x => x.Str("tag") == "block")) outbounds.Add(new JsonObject().Put("type", "block").Put("tag", "block"));
 
         J.Require(config["inbounds"] is null || config["inbounds"] is JsonArray, "В custom JSON параметр inbounds должен быть массивом");
