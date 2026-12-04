@@ -1,141 +1,347 @@
-﻿<Window x:Class="TornexVPN.Desktop.MainWindow"
-        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Tornex VPN" Width="1320" Height="850" MinWidth="1120" MinHeight="720" Closing="OnClosing" StateChanged="MainWindow_StateChanged" UseLayoutRounding="True" SnapsToDevicePixels="True"
-        WindowStartupLocation="CenterScreen" Background="{StaticResource BgBrush}">
+<?xml version="1.0" encoding="utf-8"?>
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Class="TornexVPN.Desktop.MainWindow" Title="Tornex VPN" Width="1580" Height="940" MinWidth="1180" MinHeight="720" Closing="OnClosing" StateChanged="MainWindow_StateChanged" UseLayoutRounding="True" SnapsToDevicePixels="True" WindowStartupLocation="CenterScreen" Background="{StaticResource BgBrush}">
+  <Window.Resources>
+    <Style x:Key="RailNavButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Width" Value="72" />
+      <Setter Property="Height" Value="58" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="FontSize" Value="22" />
+      <Setter Property="FontWeight" Value="Normal" />
+      <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Background" Value="#111622" />
+      <Setter Property="BorderBrush" Value="#202839" />
+    </Style>
+    <Style x:Key="PowerButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Width" Value="116" />
+      <Setter Property="Height" Value="116" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="FontFamily" Value="Segoe UI Symbol, Segoe UI" />
+      <Setter Property="FontSize" Value="48" />
+      <Setter Property="FontWeight" Value="Light" />
+      <Setter Property="Foreground" Value="#080A10" />
+      <Setter Property="Background" Value="#8B7BFF" />
+      <Setter Property="BorderBrush" Value="#8B7BFF" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Grid>
+              <Ellipse Fill="{TemplateBinding Background}" Opacity="0.16" Margin="-17" />
+              <Border x:Name="PowerCore" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="60">
+                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True" />
+              </Border>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="PowerCore" Property="Opacity" Value="0.88" />
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="PowerCore" Property="Opacity" Value="0.72" />
+                <Setter TargetName="PowerCore" Property="RenderTransform">
+                  <Setter.Value>
+                    <ScaleTransform ScaleX="0.96" ScaleY="0.96" />
+                  </Setter.Value>
+                </Setter>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="PowerCore" Property="Opacity" Value="0.45" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="ConnectionActionButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="HorizontalContentAlignment" Value="Left" />
+      <Setter Property="Height" Value="48" />
+      <Setter Property="Padding" Value="14,0" />
+      <Setter Property="Background" Value="#11131C" />
+      <Setter Property="BorderBrush" Value="#242839" />
+      <Setter Property="FontSize" Value="12" />
+    </Style>
+  </Window.Resources>
   <Grid>
-    <Grid.ColumnDefinitions><ColumnDefinition Width="244"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-    <!-- Sidebar -->
-    <Border Grid.Column="0" Background="#0D1729" BorderBrush="#1D2B43" BorderThickness="0,0,1,0">
-      <DockPanel LastChildFill="True" Margin="18,22,18,18">
-        <StackPanel DockPanel.Dock="Top">
-          <StackPanel Orientation="Horizontal" Margin="0,0,0,28">
-            <Border Width="48" Height="48" CornerRadius="13" Background="#182A43" Padding="4">
-              <Image Source="pack://application:,,,/Assets/tornex_mark.png" Stretch="Uniform" />
-            </Border>
-            <StackPanel VerticalAlignment="Center" Margin="11,0,0,0">
-              <TextBlock Text="TORNEX" FontSize="18" FontWeight="Bold" />
-              <TextBlock Text="VPN CLIENT" FontSize="10" Foreground="{StaticResource MutedBrush}" />
-            </StackPanel>
-          </StackPanel>
-          <TextBlock Text="РАБОЧЕЕ ПРОСТРАНСТВО" FontSize="9" Foreground="#71829D" FontWeight="SemiBold" Margin="8,0,0,10" />
-          <Button x:Name="NavHome" Content="◈   Обзор" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavHome_Click" Background="#1C3048" BorderBrush="#2D5267" />
-          <Button x:Name="NavServers" Content="◉   Серверы" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavServers_Click" />
-          <Button x:Name="NavSubs" Content="▤   Подписки" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavSubs_Click" />
-          <Button x:Name="NavRouting" Content="⌘   Маршрутизация" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavRouting_Click" />
-          <Button x:Name="NavSettings" Content="⚙   Настройки" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavSettings_Click" />
-          <Button x:Name="NavRoadmap" Content="☑   Готовность" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavRoadmap_Click" />
-          <Button x:Name="NavLogs" Content="≋   Журнал" HorizontalContentAlignment="Left" Margin="0,0,0,5" Click="NavLogs_Click" />
-        </StackPanel>
-        <StackPanel DockPanel.Dock="Bottom">
-          <Border Background="#142239" BorderBrush="#233650" BorderThickness="1" CornerRadius="12" Padding="12" Margin="0,0,0,14">
-            <StackPanel>
-              <StackPanel Orientation="Horizontal">
-                <Ellipse x:Name="SidebarStatusDot" Width="7" Height="7" Fill="#8392A8" VerticalAlignment="Center" />
-                <TextBlock x:Name="SidebarStatusText" Text="Не подключено" FontSize="11" Foreground="#AEBBD0" Margin="8,0,0,0" />
-              </StackPanel>
-              <TextBlock Text="sing-box core" FontSize="10" Foreground="#71829D" Margin="15,7,0,0" />
-              <TextBlock x:Name="CoreVersionText" Text="Не установлен" FontSize="11" Foreground="{StaticResource TextBrush}" Margin="15,2,0,0" />
-            </StackPanel>
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="88" />
+      <ColumnDefinition Width="*" />
+      <ColumnDefinition Width="340" />
+    </Grid.ColumnDefinitions>
+    <Border Grid.Column="0" Background="#090B12" BorderBrush="#202637" BorderThickness="0,0,1,0">
+      <DockPanel LastChildFill="True" Margin="6,10,6,12">
+        <StackPanel DockPanel.Dock="Top" HorizontalAlignment="Center">
+          <Border Width="44" Height="44" CornerRadius="14" Background="#171B2C" BorderBrush="#34304E" BorderThickness="1" Padding="5" Margin="0,0,0,5">
+            <Image Source="pack://application:,,,/Assets/tornex_mark.png" Stretch="Uniform" />
           </Border>
-          <TextBlock Text="TORNEX VPN · WINDOWS" FontSize="9" Foreground="#566782" HorizontalAlignment="Center" />
+          <TextBlock Text="TORNEX" FontSize="9" FontWeight="Bold" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Center" />
+          <TextBlock Text="VPN CLIENT" FontSize="7" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Center" Margin="0,1,0,13" />
+          <Button x:Name="NavHome" Style="{StaticResource RailNavButton}" Margin="0,0,0,8" ToolTip="Главная" Click="NavHome_Click" Background="#25213F" BorderBrush="#5A4D8A" Foreground="{StaticResource AccentBrush}">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <TextBlock Text="⌂" FontSize="20" HorizontalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+              <TextBlock Text="Главная" FontSize="9" HorizontalAlignment="Center" Margin="0,2,0,0" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="NavServers" Style="{StaticResource RailNavButton}" Margin="0,0,0,8" ToolTip="Серверы" Click="NavServers_Click">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <TextBlock Text="▦" FontSize="20" HorizontalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+              <TextBlock Text="Серверы" FontSize="9" HorizontalAlignment="Center" Margin="0,2,0,0" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="NavSubs" Style="{StaticResource RailNavButton}" Margin="0,0,0,8" ToolTip="Магазин и подписки" Click="NavSubs_Click">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <TextBlock Text="▤" FontSize="20" HorizontalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+              <TextBlock Text="Магазин" FontSize="9" HorizontalAlignment="Center" Margin="0,2,0,0" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="NavRouting" Style="{StaticResource RailNavButton}" Margin="0,0,0,8" ToolTip="Маршруты и правила трафика" Click="NavRouting_Click">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <TextBlock Text="⑂" FontSize="20" HorizontalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+              <TextBlock Text="Маршруты" FontSize="9" HorizontalAlignment="Center" Margin="0,2,0,0" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="NavSettings" Style="{StaticResource RailNavButton}" Margin="0,0,0,8" ToolTip="Настройки" Click="NavSettings_Click">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <TextBlock Text="⚙" FontSize="20" HorizontalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+              <TextBlock Text="Настройки" FontSize="9" HorizontalAlignment="Center" Margin="0,2,0,0" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+            </StackPanel>
+          </Button>
+        </StackPanel>
+        <StackPanel DockPanel.Dock="Bottom" HorizontalAlignment="Center">
+          <Border Height="1" Width="42" Background="#252B3A" Margin="0,0,0,10" />
+          <Button x:Name="NavRoadmap" Style="{StaticResource RailNavButton}" Margin="0,0,0,8" ToolTip="Готовность проекта" Click="NavRoadmap_Click">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <TextBlock Text="✓" FontSize="20" HorizontalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+              <TextBlock Text="Готовность" FontSize="9" HorizontalAlignment="Center" Margin="0,2,0,0" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="NavLogs" Style="{StaticResource RailNavButton}" Margin="0,0,0,12" ToolTip="Журнал событий" Click="NavLogs_Click">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <TextBlock Text="≋" FontSize="20" HorizontalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+              <TextBlock Text="Журнал" FontSize="9" HorizontalAlignment="Center" Margin="0,2,0,0" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+            </StackPanel>
+          </Button>
+          <Ellipse x:Name="SidebarStatusDot" Width="8" Height="8" Fill="#8392A8" ToolTip="Состояние VPN" Margin="0,0,0,5" />
+          <TextBlock x:Name="SidebarStatusText" Text="OFFLINE" FontSize="8" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Center" ToolTip="Состояние VPN" />
         </StackPanel>
       </DockPanel>
     </Border>
-
-    <!-- Main workspace -->
-    <Grid Grid.Column="1" Margin="30,24,30,22">
-      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-      <Grid Grid.Row="0" Margin="0,0,0,23">
-        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-        <StackPanel>
-          <TextBlock x:Name="PageTitle" Text="Обзор" FontSize="27" FontWeight="SemiBold" />
-          <TextBlock x:Name="PageSubtitle" Text="Состояние соединения и быстрый доступ к серверам" FontSize="12" Foreground="{StaticResource MutedBrush}" Margin="0,5,0,0" />
+    <Grid Grid.Column="1" Margin="18,15,12,12">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="*" />
+        <RowDefinition Height="Auto" />
+      </Grid.RowDefinitions>
+      <Grid Grid.Row="0" Margin="0,0,0,12">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock x:Name="PageTitle" Text="Главная" FontSize="23" FontWeight="Bold" />
+          <TextBlock x:Name="PageSubtitle" Text="Ваше подключение и конфигурации" FontSize="11" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
         </StackPanel>
-        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-          <Border Background="#142239" CornerRadius="8" Padding="10,7" Margin="0,0,10,0">
-            <StackPanel Orientation="Horizontal">
-              <Ellipse x:Name="CoreDot" Width="7" Height="7" Fill="#8392A8" VerticalAlignment="Center" />
-              <TextBlock x:Name="CoreStatusText" Text="Ядро не установлено" FontSize="11" Foreground="#B2C0D4" Margin="7,0,0,0" />
-            </StackPanel>
-          </Border>
-          <Button x:Name="InstallCoreButton" Content="↓  Установить ядро" Click="InstallCore_Click" />
-        </StackPanel>
-      </Grid>
-
-      <!-- Home -->
-      <Grid x:Name="HomePage" Grid.Row="1" Visibility="Visible">
-        <Grid.RowDefinitions><RowDefinition Height="258"/><RowDefinition Height="16"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-        <Border Grid.Row="0" CornerRadius="18" BorderBrush="#27405C" BorderThickness="1" Background="#12233A" ClipToBounds="True">
-          <Grid>
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="330"/></Grid.ColumnDefinitions>
-            <StackPanel Margin="26,23,10,20" VerticalAlignment="Center">
-              <Border Background="#1C3C4B" CornerRadius="100" Padding="10,5" HorizontalAlignment="Left">
-                <StackPanel Orientation="Horizontal"><Ellipse Width="6" Height="6" Fill="{StaticResource AccentBrush}" VerticalAlignment="Center"/><TextBlock Text="  PRIVATE NETWORK" FontSize="9" Foreground="#C6F8F1" FontWeight="SemiBold"/></StackPanel>
-              </Border>
-              <TextBlock x:Name="ConnectionHeadline" Text="Настройте Tornex VPN." FontSize="28" FontWeight="SemiBold" Margin="0,15,0,0" TextWrapping="Wrap" />
-              <TextBlock x:Name="ConnectionDescription" Text="Установите сетевое ядро и добавьте сервер или подписку." FontSize="12" Foreground="#9EB0C8" Margin="0,9,0,0" TextWrapping="Wrap" />
-              <StackPanel Margin="0,18,0,0">
-                <StackPanel Orientation="Horizontal">
-                  <Button x:Name="ConnectButton" Style="{StaticResource PrimaryButton}" Content="Подключиться" Width="154" Click="Connect_Click" />
-                  <Button Content="Выбрать сервер" Margin="10,0,0,0" Click="NavServers_Click" />
-                </StackPanel>
-                <Button x:Name="TrafficCheckButton" Content="Проверить интернет и внешний IP" HorizontalAlignment="Left" Margin="0,9,0,0" Padding="11,7" FontSize="11" IsEnabled="False" Click="TrafficCheck_Click" ToolTip="Проверяет HTTPS-доступ и показывает внешний IP через сетевой стек Windows без системного прокси; это не полный тест утечек." />
-                <Border Background="#10233B" BorderBrush="#263650" BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,10,0,0" HorizontalAlignment="Left">
-                  <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="↓" Foreground="{StaticResource AccentBrush}" FontSize="16" FontWeight="Bold" />
-                    <TextBlock x:Name="DownloadRateText" Text="0 Б/с" Margin="5,0,18,0" VerticalAlignment="Center" FontWeight="SemiBold" />
-                    <TextBlock Text="↑" Foreground="{StaticResource Accent2Brush}" FontSize="16" FontWeight="Bold" />
-                    <TextBlock x:Name="UploadRateText" Text="0 Б/с" Margin="5,0,18,0" VerticalAlignment="Center" FontWeight="SemiBold" />
-                    <TextBlock x:Name="TrafficTotalText" Text="↑ 0 Б   ↓ 0 Б" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" FontSize="10" />
-                  </StackPanel>
-                </Border>
-              </StackPanel>
-            </StackPanel>
-            <Grid Grid.Column="1">
-              <Ellipse Width="230" Height="230" Fill="#16415A" Opacity="0.36" HorizontalAlignment="Center" VerticalAlignment="Center" />
-              <Ellipse Width="174" Height="174" Stroke="#2C8192" StrokeThickness="1" Opacity="0.55" HorizontalAlignment="Center" VerticalAlignment="Center" />
-              <Ellipse Width="126" Height="126" Fill="#172C48" Stroke="#3CCFC5" StrokeThickness="1.2" HorizontalAlignment="Center" VerticalAlignment="Center" />
-              <Image Source="pack://application:,,,/Assets/tornex_mark.png" Width="113" Height="113" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" />
-            </Grid>
-          </Grid>
+        <TextBox x:Name="SearchBox" Grid.Column="1" Width="218" Height="36" Margin="0,0,10,0" VerticalContentAlignment="Center" ToolTip="Поиск по названию, адресу или протоколу" TextChanged="SearchBox_TextChanged" Visibility="Collapsed" />
+        <Border Grid.Column="2" Background="#151A29" BorderBrush="#2A3044" BorderThickness="1" CornerRadius="9" Padding="10,7" Margin="0,0,9,0" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal">
+            <Ellipse x:Name="CoreDot" Width="7" Height="7" Fill="#8392A8" VerticalAlignment="Center" />
+            <TextBlock x:Name="CoreStatusText" Text="Ядро не установлено" FontSize="10" Foreground="#C6CDDD" Margin="7,0,0,0" VerticalAlignment="Center" />
+          </StackPanel>
         </Border>
-        <Grid Grid.Row="2">
-          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-          <Grid Grid.Row="0" Margin="0,0,0,12">
-            <TextBlock Text="СЕРВЕРЫ" Foreground="{StaticResource MutedBrush}" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" />
-            <Button Content="Все серверы →" HorizontalAlignment="Right" Padding="10,5" FontSize="11" Click="NavServers_Click" />
-          </Grid>
-          <Border Grid.Row="1" CornerRadius="14" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" Background="{StaticResource PanelBrush}">
-            <Grid>
-              <DataGrid x:Name="HomeNodesGrid" ItemsSource="{Binding NodesView}" AutoGenerateColumns="False" IsReadOnly="True" SelectionChanged="NodesGrid_SelectionChanged" MouseDoubleClick="NodesGrid_DoubleClick" Background="Transparent">
-                <DataGrid.Columns>
-                  <DataGridTextColumn Header="СЕРВЕР" Binding="{Binding Name}" Width="2*" />
-                  <DataGridTextColumn Header="ПРОТОКОЛ" Binding="{Binding Protocol}" Width="*" />
-                  <DataGridTextColumn Header="АДРЕС" Binding="{Binding Endpoint}" Width="2*" />
-                  <DataGridTextColumn Header="ИЗБРАННОЕ" Binding="{Binding FavoriteDisplay}" Width="*" />
-                </DataGrid.Columns>
-              </DataGrid>
-              <StackPanel x:Name="HomeEmptyState" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="520" Margin="24" IsHitTestVisible="True">
-                <TextBlock x:Name="HomeEmptyTitle" Text="Список серверов пока пуст" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                <TextBlock x:Name="HomeEmptySubtitle" Text="Добавьте ссылку, файл конфигурации или HTTPS-подписку." Foreground="{StaticResource MutedBrush}" FontSize="12" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Margin="0,7,0,14" />
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                  <Button Content="Вставить ссылку" Click="ImportClipboard_Click" Padding="11,7" />
-                  <Button Content="Импорт файла" Click="ImportFile_Click" Margin="8,0,0,0" Padding="11,7" />
-                  <Button Content="Подписка" Click="AddSubscription_Click" Margin="8,0,0,0" Padding="11,7" Style="{StaticResource PrimaryButton}" />
-                </StackPanel>
+        <Button x:Name="InstallCoreButton" Grid.Column="3" Content="↓ Ядро" Click="InstallCore_Click" Height="36" Padding="12,0" FontSize="11" />
+      </Grid>
+      <Grid x:Name="HomePage" Grid.Row="1" Visibility="Visible">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Margin="4,0,4,16">
+            <Grid Margin="0,2,0,14">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <StackPanel VerticalAlignment="Center">
+                <TextBlock Text="TORNEX · ДОМАШНЯЯ ПАНЕЛЬ" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" />
+                <TextBlock Text="Ваше подключение и конфигурации" FontSize="13" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0" />
+                <TextBlock x:Name="HomeServerCountText" Text="0 конфигураций" FontSize="10" Foreground="{StaticResource Accent2Brush}" Margin="0,6,0,0" />
+              </StackPanel>
+              <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="HomeAutoSelectButton" Content="⚡ Автовыбор сервера" Click="MeasureBestVpnRtt_Click" Padding="12,8" FontSize="11" Style="{StaticResource PrimaryButton}" ToolTip="Последовательно проверит профили через настоящий Windows TUN, выберет профиль с минимальным HTTPS round-trip и предложит подключиться." />
+                <Button Content="Серверы →" Click="NavServers_Click" Margin="8,0,0,0" Padding="12,8" FontSize="11" />
               </StackPanel>
             </Grid>
-          </Border>
-        </Grid>
+            <Border x:Name="HomeSelectedCard" Visibility="Collapsed" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="16" Padding="18" Margin="0,0,0,14">
+              <StackPanel>
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <StackPanel>
+                    <TextBlock Text="ВЫБРАННЫЙ СЕРВЕР" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" />
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0" VerticalAlignment="Center">
+                      <Border Background="#25203E" BorderBrush="#51458A" BorderThickness="1" CornerRadius="8" Padding="9,6" VerticalAlignment="Center">
+                        <TextBlock x:Name="HomeSelectedProtocol" Text="VLESS" FontSize="10" FontWeight="Bold" Foreground="#B9AEFF" />
+                      </Border>
+                      <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="HomeSelectedName" Text="Выберите конфигурацию" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="HomeSelectedEndpoint" Text="—" FontSize="11" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </StackPanel>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Content="Проверить" Click="ProbeSelectedNode_Click" Padding="12,8" FontSize="11" />
+                    <Button Content="Все серверы →" Click="NavServers_Click" Margin="8,0,0,0" Padding="12,8" FontSize="11" />
+                  </StackPanel>
+                </Grid>
+                <Border Height="1" Background="{StaticResource BorderBrush2}" Margin="0,14,0,10" />
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                  <TextBlock Text="Узел" Foreground="{StaticResource MutedBrush}" FontSize="10" />
+                  <TextBlock x:Name="HomeSelectedTcpText" Text="Проверка не выполнялась" Foreground="{StaticResource Accent2Brush}" FontSize="10" FontWeight="SemiBold" Margin="8,0,0,0" />
+                  <Border Width="1" Height="14" Background="{StaticResource BorderBrush2}" Margin="14,0" />
+                  <TextBlock Text="Через VPN" Foreground="{StaticResource MutedBrush}" FontSize="10" />
+                  <TextBlock x:Name="HomeSelectedVpnRttText" Text="—" Foreground="{StaticResource AccentBrush}" FontSize="10" FontWeight="SemiBold" Margin="8,0,0,0" />
+                </StackPanel>
+              </StackPanel>
+            </Border>
+            <StackPanel x:Name="HomeEmptyState" HorizontalAlignment="Stretch" Margin="0,0,0,14" IsHitTestVisible="True">
+              <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="16" Padding="22">
+                <StackPanel HorizontalAlignment="Center" MaxWidth="560">
+                  <Border Width="58" Height="58" CornerRadius="18" Background="#201B38" HorizontalAlignment="Center" Padding="11">
+                    <Image Source="pack://application:,,,/Assets/tornex_mark.png" Stretch="Uniform" />
+                  </Border>
+                  <TextBlock x:Name="HomeEmptyTitle" Text="Серверов пока нет" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,13,0,0" />
+                  <TextBlock x:Name="HomeEmptySubtitle" Text="Добавьте ссылку, подписку или файл конфигурации." Foreground="{StaticResource MutedBrush}" FontSize="12" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Margin="0,6,0,14" />
+                  <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                    <Button Content="＋ Добавить сервер" Click="ImportText_Click" Padding="12,8" Style="{StaticResource PrimaryButton}" />
+                    <Button Content="Импорт файла" Click="ImportFile_Click" Margin="8,0,0,0" Padding="12,8" />
+                    <Button Content="Подписка" Click="AddSubscription_Click" Margin="8,0,0,0" Padding="12,8" />
+                  </StackPanel>
+                  <Button Content="Открыть список серверов" Click="NavServers_Click" Margin="0,10,0,0" Padding="12,8" />
+                </StackPanel>
+              </Border>
+            </StackPanel>
+            <Grid Margin="0,0,0,8">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <TextBlock Text="ТРАФИК" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+              <TextBlock Text="Данные обновляются во время VPN-сессии" Grid.Column="1" FontSize="10" Foreground="{StaticResource MutedBrush}" />
+            </Grid>
+            <Grid Margin="0,0,0,14">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+              <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="16">
+                <StackPanel>
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="28" Height="28" CornerRadius="14" Background="#162E39" VerticalAlignment="Center">
+                      <TextBlock Text="↓" Foreground="{StaticResource Accent2Brush}" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <TextBlock Text="Загрузка" Foreground="{StaticResource MutedBrush}" FontSize="11" Margin="9,0,0,0" VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock x:Name="DownloadRateText" Text="—" FontSize="22" FontWeight="Bold" Margin="0,10,0,0" />
+                  <TextBlock Text="Входящий трафик" Foreground="{StaticResource MutedBrush}" FontSize="10" Margin="0,3,0,0" />
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="2" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="16">
+                <StackPanel>
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="28" Height="28" CornerRadius="14" Background="#2B2340" VerticalAlignment="Center">
+                      <TextBlock Text="↑" Foreground="{StaticResource AccentBrush}" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <TextBlock Text="Отдача" Foreground="{StaticResource MutedBrush}" FontSize="11" Margin="9,0,0,0" VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock x:Name="UploadRateText" Text="—" FontSize="22" FontWeight="Bold" Margin="0,10,0,0" />
+                  <TextBlock Text="Исходящий трафик" Foreground="{StaticResource MutedBrush}" FontSize="10" Margin="0,3,0,0" />
+                </StackPanel>
+              </Border>
+            </Grid>
+            <TextBlock x:Name="TrafficTotalText" Text="↑ 0 Б   ↓ 0 Б" Foreground="{StaticResource MutedBrush}" FontSize="10" HorizontalAlignment="Right" Margin="0,0,2,14" />
+            <Grid Margin="0,0,0,8">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <TextBlock Text="СТАТИСТИКА" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+              <TextBlock Text="Локальные данные Tornex" Grid.Column="1" FontSize="10" Foreground="{StaticResource MutedBrush}" />
+            </Grid>
+            <Grid Margin="0,0,0,14">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="10" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="10" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+              <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="13" Padding="14">
+                <StackPanel>
+                  <TextBlock x:Name="HomeServersStat" Text="0" FontSize="23" FontWeight="Bold" Foreground="{StaticResource TextBrush}" />
+                  <TextBlock Text="Серверы" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="2" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="13" Padding="14">
+                <StackPanel>
+                  <TextBlock x:Name="HomeSubscriptionsStat" Text="0" FontSize="23" FontWeight="Bold" Foreground="{StaticResource TextBrush}" />
+                  <TextBlock Text="Подписки" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="4" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="13" Padding="14">
+                <StackPanel>
+                  <TextBlock x:Name="HomeFavoritesStat" Text="0" FontSize="23" FontWeight="Bold" Foreground="{StaticResource TextBrush}" />
+                  <TextBlock Text="Избранное" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+                </StackPanel>
+              </Border>
+            </Grid>
+            <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="15" Padding="16" Margin="0,0,0,8">
+              <StackPanel>
+                <Grid Margin="0,0,0,10">
+                  <TextBlock Text="ПОДПИСКИ" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+                  <Button Grid.Column="1" Content="Магазин →" Click="NavSubs_Click" HorizontalAlignment="Right" Padding="10,6" FontSize="10" />
+                </Grid>
+                <StackPanel x:Name="HomeSubscriptionsEmpty" Visibility="Collapsed" HorizontalAlignment="Center" Margin="0,8,0,4">
+                  <TextBlock Text="Подписок пока нет" FontSize="12" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Center" />
+                  <Button Content="Добавить подписку" Click="AddSubscription_Click" Style="{StaticResource PrimaryButton}" Margin="0,9,0,0" Padding="12,7" />
+                </StackPanel>
+                <ItemsControl ItemsSource="{Binding Subscriptions}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border Background="{StaticResource PanelAltBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,0,0,8">
+                        <Grid>
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                          </Grid.ColumnDefinitions>
+                          <StackPanel>
+                            <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" />
+                            <TextBlock Text="{Binding UsageDisplay}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0" />
+                          </StackPanel>
+                          <TextBlock Grid.Column="1" Text="{Binding ExpiryDisplay}" Foreground="{StaticResource MutedBrush}" FontSize="10" VerticalAlignment="Center" Margin="12,0,0,0" />
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
       </Grid>
-
-      <!-- Servers -->
       <Grid x:Name="ServersPage" Grid.Row="1" Visibility="Collapsed">
-        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="12"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="12" />
+          <RowDefinition Height="*" />
+          <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
         <Grid Grid.Row="0">
-          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-          <TextBox x:Name="SearchBox" Width="280" HorizontalAlignment="Left" VerticalContentAlignment="Center" ToolTip="Поиск по названию, адресу или протоколу" TextChanged="SearchBox_TextChanged" />
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
           <StackPanel Grid.Column="1" Orientation="Horizontal">
             <Button Content="Вставить ссылку" Margin="0,0,8,0" Click="ImportClipboard_Click" />
             <Button Content="Импорт файла" Margin="0,0,8,0" Click="ImportFile_Click" />
@@ -147,16 +353,73 @@
         </Grid>
         <Border Grid.Row="2" CornerRadius="14" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" Background="{StaticResource PanelBrush}">
           <Grid>
-            <DataGrid x:Name="NodesGrid" ItemsSource="{Binding NodesView}" AutoGenerateColumns="False" IsReadOnly="True" SelectionChanged="NodesGrid_SelectionChanged" MouseDoubleClick="NodesGrid_DoubleClick" Background="Transparent">
+            <DataGrid x:Name="NodesGrid" ItemsSource="{Binding NodesView}" AutoGenerateColumns="False" IsReadOnly="True" SelectionChanged="NodesGrid_SelectionChanged" MouseDoubleClick="NodesGrid_DoubleClick" Background="Transparent" HeadersVisibility="None" RowHeight="72" ColumnHeaderHeight="0" GridLinesVisibility="None" CanUserResizeRows="False" CanUserReorderColumns="False" CanUserResizeColumns="False" CanUserSortColumns="True" AlternationCount="2">
               <DataGrid.Columns>
-                <DataGridTextColumn Header="НАЗВАНИЕ" Binding="{Binding Name}" Width="2*" />
-                <DataGridTextColumn Header="ПРОТОКОЛ" Binding="{Binding Protocol}" Width="*" />
-                <DataGridTextColumn Header="СЕРВЕР" Binding="{Binding Host}" Width="2*" />
-                <DataGridTextColumn Header="ПОРТ" Binding="{Binding Port}" Width="70" />
-                <DataGridTextColumn Header="ENDPOINT / DNS" Binding="{Binding TcpLatencyDisplay}" Width="160"><DataGridTextColumn.ElementStyle><Style TargetType="TextBlock"><Setter Property="ToolTip" Value="{Binding LastProbeDetails}"/><Setter Property="TextTrimming" Value="CharacterEllipsis"/></Style></DataGridTextColumn.ElementStyle></DataGridTextColumn>
-                <DataGridTextColumn Header="VPN RTT" Binding="{Binding VpnRttDisplay}" Width="90" />
-                <DataGridTextColumn Header="ИЗБРАННОЕ" Binding="{Binding FavoriteDisplay}" Width="100" />
-                <DataGridTextColumn Header="ИСТОЧНИК" Binding="{Binding SubscriptionId, TargetNullValue=Локально}" Width="*" />
+                <DataGridTemplateColumn Width="2.6*" SortMemberPath="Name">
+                  <DataGridTemplateColumn.CellTemplate>
+                    <DataTemplate>
+                      <Grid Margin="3,2">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <Border Width="34" Height="34" CornerRadius="12" Background="#25203E" BorderBrush="#51458A" BorderThickness="1" VerticalAlignment="Center" HorizontalAlignment="Center">
+                          <TextBlock Text="◈" Foreground="#B9AEFF" FontSize="17" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="8,0,0,0">
+                          <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Text="{Binding Endpoint}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                      </Grid>
+                    </DataTemplate>
+                  </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+                <DataGridTemplateColumn Width="112" SortMemberPath="Protocol">
+                  <DataGridTemplateColumn.CellTemplate>
+                    <DataTemplate>
+                      <Border Background="#211D38" BorderBrush="#41386C" BorderThickness="1" CornerRadius="8" Padding="9,5" HorizontalAlignment="Left" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Protocol}" FontSize="10" FontWeight="SemiBold" Foreground="#B9AEFF" />
+                      </Border>
+                    </DataTemplate>
+                  </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+                <DataGridTemplateColumn Width="120" SortMemberPath="LastTcpLatencyMs">
+                  <DataGridTemplateColumn.CellTemplate>
+                    <DataTemplate>
+                      <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="TCP / DNS" FontSize="8" Foreground="{StaticResource MutedBrush}" />
+                        <TextBlock Text="{Binding TcpLatencyDisplay}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Accent2Brush}" Margin="0,3,0,0" ToolTip="{Binding LastProbeDetails}" />
+                      </StackPanel>
+                    </DataTemplate>
+                  </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+                <DataGridTemplateColumn Width="112" SortMemberPath="LastVpnRttMs">
+                  <DataGridTemplateColumn.CellTemplate>
+                    <DataTemplate>
+                      <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="VPN RTT" FontSize="8" Foreground="{StaticResource MutedBrush}" />
+                        <TextBlock Text="{Binding VpnRttDisplay}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="0,3,0,0" />
+                      </StackPanel>
+                    </DataTemplate>
+                  </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+                <DataGridTemplateColumn Width="44" SortMemberPath="Favorite">
+                  <DataGridTemplateColumn.CellTemplate>
+                    <DataTemplate>
+                      <TextBlock x:Name="FavoriteIcon" FontSize="17" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <TextBlock.Style>
+                          <Style TargetType="TextBlock">
+                            <Setter Property="Text" Value="☆" />
+                            <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
+                            <Style.Triggers>
+                              <DataTrigger Binding="{Binding Favorite}" Value="True">
+                                <Setter Property="Text" Value="★" />
+                                <Setter Property="Foreground" Value="#E5BD63" />
+                              </DataTrigger>
+                            </Style.Triggers>
+                          </Style>
+                        </TextBlock.Style>
+                      </TextBlock>
+                    </DataTemplate>
+                  </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
               </DataGrid.Columns>
             </DataGrid>
             <StackPanel x:Name="ServersEmptyState" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="520" Margin="24">
@@ -183,10 +446,13 @@
           </StackPanel>
         </Grid>
       </Grid>
-
-      <!-- Subscriptions -->
       <Grid x:Name="SubscriptionsPage" Grid.Row="1" Visibility="Collapsed">
-        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="12"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="12" />
+          <RowDefinition Height="*" />
+          <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
         <StackPanel Grid.Row="0" Orientation="Horizontal" HorizontalAlignment="Right">
           <Button Content="Добавить подписку" Style="{StaticResource PrimaryButton}" Click="AddSubscription_Click" />
           <Button Content="Обновить выбранную" Margin="8,0,0,0" Click="RefreshSubscription_Click" />
@@ -214,8 +480,6 @@
         </Border>
         <TextBlock Grid.Row="3" Text="Подписки загружаются напрямую с HTTPS-адреса поставщика. Секреты профилей хранятся локально в зашифрованном виде." Foreground="{StaticResource MutedBrush}" FontSize="11" Margin="2,12,0,0" />
       </Grid>
-
-      <!-- Routing -->
       <ScrollViewer x:Name="RoutingPage" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
         <StackPanel>
           <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20" Margin="0,0,0,14">
@@ -233,7 +497,13 @@
               <TextBlock Text="ПРАВИЛА ПО ДОМЕНАМ" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
               <TextBlock Text="По одному домену в строке. Поддомены также будут совпадать. Максимум 200 доменов на список." Margin="0,7,0,14" Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" />
               <Grid>
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="14" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="14" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
                   <TextBlock Text="НАПРЯМУЮ" Foreground="{StaticResource TextBrush}" FontWeight="SemiBold" FontSize="10" Margin="0,0,0,6" />
                   <TextBox x:Name="DirectDomainsBox" Height="112" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" />
@@ -248,7 +518,10 @@
                 </StackPanel>
               </Grid>
               <Grid Margin="0,14,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="240"/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="240" />
+                </Grid.ColumnDefinitions>
                 <CheckBox x:Name="BypassLanCheck" Content="Локальные сети и private IP — напрямую" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" />
                 <StackPanel Grid.Column="1">
                   <TextBlock Text="ПОЛИТИКА QUIC" Foreground="{StaticResource MutedBrush}" FontSize="10" Margin="0,0,0,5" />
@@ -264,7 +537,10 @@
           </Border>
           <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20" Margin="0,0,0,14">
             <Grid>
-              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
               <StackPanel>
                 <TextBlock Text="РАСШИРЕННЫЕ ПРАВИЛА" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
                 <TextBlock x:Name="RouteRulesCountText" Text="Пользовательские правила не добавлены." Margin="0,7,0,0" Foreground="{StaticResource TextBrush}" FontSize="12" />
@@ -286,37 +562,56 @@
           </Border>
         </StackPanel>
       </ScrollViewer>
-
-      <!-- Settings -->
       <ScrollViewer x:Name="SettingsPage" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
         <StackPanel>
           <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20" Margin="0,0,0,14">
             <StackPanel>
               <TextBlock Text="DNS И СЕТЬ" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
               <Grid Margin="0,14,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="260"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="190" />
+                  <ColumnDefinition Width="260" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
                 <TextBlock Text="DNS-провайдер" VerticalAlignment="Center" Foreground="{StaticResource TextBrush}" />
                 <ComboBox x:Name="DnsProviderBox" Grid.Column="1" SelectionChanged="SettingChanged">
-                  <ComboBoxItem Content="Cloudflare"/><ComboBoxItem Content="Google"/><ComboBoxItem Content="Quad9"/>
+                  <ComboBoxItem Content="Cloudflare" />
+                  <ComboBoxItem Content="Google" />
+                  <ComboBoxItem Content="Quad9" />
                 </ComboBox>
                 <TextBlock Grid.Column="2" Text="Удалённый DNS с TLS/HTTPS через прокси-профиль" VerticalAlignment="Center" Margin="14,0,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" />
               </Grid>
               <Grid Margin="0,10,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="260"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="190" />
+                  <ColumnDefinition Width="260" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
                 <TextBlock Text="Стратегия адресов" VerticalAlignment="Center" />
                 <ComboBox x:Name="DnsStrategyBox" Grid.Column="1" SelectionChanged="SettingChanged">
-                  <ComboBoxItem Content="prefer_ipv4"/><ComboBoxItem Content="prefer_ipv6"/><ComboBoxItem Content="ipv4_only"/><ComboBoxItem Content="ipv6_only"/>
+                  <ComboBoxItem Content="prefer_ipv4" />
+                  <ComboBoxItem Content="prefer_ipv6" />
+                  <ComboBoxItem Content="ipv4_only" />
+                  <ComboBoxItem Content="ipv6_only" />
                 </ComboBox>
                 <TextBlock Grid.Column="2" Text="Предпочтение при DNS-разрешении" VerticalAlignment="Center" Margin="14,0,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" />
               </Grid>
               <Grid Margin="0,10,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="260"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="190" />
+                  <ColumnDefinition Width="260" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
                 <TextBlock Text="MTU" VerticalAlignment="Center" />
                 <TextBox x:Name="MtuBox" Grid.Column="1" Text="1400" />
                 <TextBlock Grid.Column="2" Text="576–9000; типичное значение 1400" VerticalAlignment="Center" Margin="14,0,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" />
               </Grid>
               <Grid Margin="0,10,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="260"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="190" />
+                  <ColumnDefinition Width="260" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
                 <TextBlock Text="Локальный mixed proxy" VerticalAlignment="Center" />
                 <TextBox x:Name="ProxyPortBox" Grid.Column="1" Text="10808" />
                 <TextBlock Grid.Column="2" Text="SOCKS + HTTP на 127.0.0.1" VerticalAlignment="Center" Margin="14,0,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" />
@@ -334,7 +629,11 @@
               <CheckBox x:Name="LaunchAtLoginCheck" Content="Запускать Tornex вместе с Windows (через Планировщик заданий с повышенными правами)" Margin="0,10,0,0" Foreground="{StaticResource TextBrush}" Checked="SettingChanged" Unchecked="SettingChanged" />
               <CheckBox x:Name="AutoUpdateSubscriptionsCheck" Content="Автоматически обновлять подписки, пока Tornex запущен" Margin="0,10,0,0" Foreground="{StaticResource TextBrush}" Checked="SettingChanged" Unchecked="SettingChanged" />
               <Grid Margin="24,8,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="170"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="190" />
+                  <ColumnDefinition Width="170" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
                 <TextBlock Text="Интервал обновления" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" FontSize="11" />
                 <ComboBox x:Name="SubscriptionUpdateIntervalBox" Grid.Column="1" SelectionChanged="SettingChanged">
                   <ComboBoxItem Content="Каждые 6 часов" Tag="6" />
@@ -362,7 +661,11 @@
               <TextBlock Text="КАНАЛ ОБНОВЛЕНИЙ TORNEX" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
               <TextBlock Text="HTTPS JSON-манифест вашего GitHub Releases/сервера обновлений. Установщик принимается только при совпадении SHA-256 и валидной Authenticode-подписи с указанным сертификатом." Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,7,0,9" />
               <TextBox x:Name="UpdateManifestUrlBox" ToolTip="HTTPS URL JSON-манифеста обновления" />
-              <Grid Margin="0,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Grid Margin="0,8,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="190" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
                 <TextBlock Text="Thumbprint издателя" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" />
                 <TextBox x:Name="UpdatePublisherThumbprintBox" Grid.Column="1" />
               </Grid>
@@ -372,17 +675,17 @@
           <Button Content="Сохранить настройки" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left" Margin="0,14,0,0" Click="SaveSettings_Click" />
         </StackPanel>
       </ScrollViewer>
-
-
-      <!-- Release readiness / implementation checklist -->
       <ScrollViewer x:Name="RoadmapPage" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
         <StackPanel>
           <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="22" Margin="0,0,0,14">
             <StackPanel>
               <TextBlock Text="ГОТОВНОСТЬ РЕАЛИЗАЦИИ ФУНКЦИЙ" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
               <Grid Margin="0,12,0,7">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <TextBlock Text="Этап 2.0.4 · Полный функциональный объём" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Этап 2.1.0 · Android UI для Windows" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" />
                 <TextBlock Grid.Column="1" Text="{Binding ReleaseProgressText, Mode=OneWay}" FontSize="25" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" HorizontalAlignment="Right" />
               </Grid>
               <ProgressBar x:Name="ImplementationProgressBar" Height="13" Minimum="0" Maximum="100" Value="{Binding ReleaseProgress, Mode=OneWay}" Foreground="{StaticResource AccentBrush}" Background="#263650" BorderThickness="0" />
@@ -396,7 +699,10 @@
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
                     <Grid Margin="0,5,0,5">
-                      <Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="25" />
+                        <ColumnDefinition Width="*" />
+                      </Grid.ColumnDefinitions>
                       <TextBlock Text="✓" Foreground="{StaticResource AccentBrush}" FontSize="16" FontWeight="Bold" VerticalAlignment="Top" />
                       <StackPanel Grid.Column="1">
                         <TextBlock Text="{Binding Title}" FontSize="12" FontWeight="SemiBold" />
@@ -415,7 +721,10 @@
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
                     <Grid Margin="0,5,0,5">
-                      <Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="25" />
+                        <ColumnDefinition Width="*" />
+                      </Grid.ColumnDefinitions>
                       <TextBlock Text="○" Foreground="#D5A85B" FontSize="16" FontWeight="Bold" VerticalAlignment="Top" />
                       <StackPanel Grid.Column="1">
                         <TextBlock Text="{Binding Title}" FontSize="12" FontWeight="SemiBold" />
@@ -435,10 +744,12 @@
           </Border>
         </StackPanel>
       </ScrollViewer>
-
-      <!-- Logs -->
       <Grid x:Name="LogsPage" Grid.Row="1" Visibility="Collapsed">
-        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="12"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="12" />
+          <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
           <Button Content="Очистить журнал" Click="ClearLogs_Click" />
           <Button Content="Копировать" Margin="8,0,0,0" Click="CopyLogs_Click" />
@@ -447,13 +758,60 @@
           <TextBox x:Name="LogBox" Background="Transparent" BorderThickness="0" Foreground="#B9C9D9" FontFamily="Cascadia Mono, Consolas" FontSize="11" IsReadOnly="True" TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" AcceptsReturn="True" />
         </Border>
       </Grid>
-
-      <Border Grid.Row="2" Background="#0E192B" CornerRadius="9" Padding="10,7" Margin="0,13,0,0">
+      <Border Grid.Row="2" Background="#111722" BorderBrush="#242839" BorderThickness="1" CornerRadius="9" Padding="10,7" Margin="0,10,0,0">
         <Grid>
           <TextBlock x:Name="FooterStatus" Text="Готово" FontSize="10" Foreground="{StaticResource MutedBrush}" />
-          <TextBlock Text="TUN: sing-box · Windows · v2.0.4" FontSize="10" Foreground="#64758F" HorizontalAlignment="Right" />
+          <TextBlock Text="TORNEX · WINDOWS · v2.1.0" FontSize="9" Foreground="#69738A" HorizontalAlignment="Right" />
         </Grid>
       </Border>
     </Grid>
+    <Border Grid.Column="2" Background="#080A10" BorderBrush="#202637" BorderThickness="1,0,0,0">
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Grid Margin="18,18,18,16">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+          </Grid.RowDefinitions>
+          <StackPanel Grid.Row="0" HorizontalAlignment="Stretch">
+            <TextBlock Text="ПОДКЛЮЧЕНИЕ" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Center" />
+            <TextBlock Text="Время подключения" FontSize="12" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Center" Margin="0,22,0,0" />
+            <TextBlock x:Name="ConnectionDurationText" Text="—" FontSize="27" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Center" Margin="0,4,0,0" />
+            <Grid Height="174" Margin="0,10,0,0">
+              <Ellipse Width="168" Height="168" Fill="#251E45" Opacity="0.38" HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <Ellipse Width="138" Height="138" Stroke="#57488F" StrokeThickness="1" Opacity="0.72" HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <Ellipse Width="120" Height="120" Stroke="#3A345B" StrokeThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <Button x:Name="ConnectButton" Style="{StaticResource PowerButtonStyle}" Content="⏻" ToolTip="Подключить VPN" Click="Connect_Click" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Grid>
+            <Border Background="#171B25" BorderBrush="#292F3D" BorderThickness="1" CornerRadius="18" Padding="15,9" HorizontalAlignment="Center" Margin="0,2,0,0">
+              <StackPanel Orientation="Horizontal">
+                <Ellipse Width="7" Height="7" Fill="#8A90A6" VerticalAlignment="Center" />
+                <TextBlock x:Name="ConnectionStateText" Text="Не подключено" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Margin="8,0,0,0" />
+              </StackPanel>
+            </Border>
+            <TextBlock x:Name="ConnectionHeadline" Text="Ваше подключение. Ваши правила." FontSize="15" FontWeight="SemiBold" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="0,18,0,0" />
+            <TextBlock x:Name="ConnectionDescription" Text="Выберите сервер и запустите туннель." FontSize="11" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,0" />
+            <Button x:Name="TrafficCheckButton" Content="Проверить интернет и внешний IP" IsEnabled="False" Click="TrafficCheck_Click" Margin="0,15,0,0" Padding="10,9" FontSize="10" ToolTip="Проверяет HTTPS-доступ и внешний IP через системный сетевой стек; это не полный тест утечек." />
+            <Border Background="#11131C" BorderBrush="#242839" BorderThickness="1" CornerRadius="13" Padding="5" Margin="0,17,0,0">
+              <StackPanel>
+                <Button Content="▣   Правила трафика          ›" Style="{StaticResource ConnectionActionButton}" Click="NavRouting_Click" />
+                <Border Height="1" Background="#242839" Margin="9,2" />
+                <Button Content="⑂   Маршрутизация           ›" Style="{StaticResource ConnectionActionButton}" Click="NavRouting_Click" />
+                <Border Height="1" Background="#242839" Margin="9,2" />
+                <Button Content="⚙   Настройки                 ›" Style="{StaticResource ConnectionActionButton}" Click="NavSettings_Click" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+          <StackPanel Grid.Row="1" Margin="0,18,0,0">
+            <Border Height="1" Background="#242839" Margin="0,0,0,12" />
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <Ellipse x:Name="CoreDockDot" Width="7" Height="7" Fill="#8392A8" />
+              <TextBlock Text="ЯДРО / СЕТЬ" Foreground="{StaticResource MutedBrush}" FontSize="9" FontWeight="Bold" Margin="8,0,0,0" />
+            </StackPanel>
+            <TextBlock x:Name="CoreVersionText" Text="sing-box: не установлен&#10;Xray: не установлен" FontSize="10" Foreground="{StaticResource TextBrush}" Margin="15,8,0,0" TextWrapping="Wrap" />
+            <TextBlock Text="TUN · WINDOWS" FontSize="9" Foreground="#58647A" Margin="15,7,0,0" />
+          </StackPanel>
+        </Grid>
+      </ScrollViewer>
+    </Border>
   </Grid>
 </Window>

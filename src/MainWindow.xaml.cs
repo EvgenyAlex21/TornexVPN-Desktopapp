@@ -48,6 +48,8 @@ public partial class MainWindow : Window
     private Drawing.Icon? _trayDrawingIcon;
     private readonly DispatcherTimer _subscriptionUpdateTimer = new() { Interval = TimeSpan.FromMinutes(15) };
     private readonly DispatcherTimer _ruleSetUpdateTimer = new() { Interval = TimeSpan.FromMinutes(15) };
+    private readonly DispatcherTimer _connectionDurationTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private DateTimeOffset? _connectionStartedAt;
     private CancellationTokenSource? _subscriptionUpdateCts;
     private CancellationTokenSource? _ruleSetUpdateCts;
     private NodeProfile? _activeNode;
@@ -60,6 +62,7 @@ public partial class MainWindow : Window
 
     public IReadOnlyList<ChecklistItem> ImplementedItems { get; } =
     [
+        new("Android-style Windows UI", "Главная панель Android Tornex с выбранным сервером, трафиком, счётчиками и подписками; отдельный список профилей, компактная навигация и постоянная правая панель подключения."),
         new("Windows Kill Switch через WFP", "Постоянные IPv4/IPv6 ALE_AUTH_CONNECT block filters, разрешения Tornex/sing-box/Xray/loopback и команда аварийного восстановления.") ,
         new("Удалённые Rule Sets", "HTTPS-загрузка, проверка binary/source, SHA-256, atomic replace, расписание и подключение локальных наборов к route rules."),
         new("Настоящий VPN RTT", "Последовательный запуск каждого профиля как системного TUN и измерение HTTPS round-trip через Windows network stack с фиксацией внешнего IP."),
@@ -73,12 +76,12 @@ public partial class MainWindow : Window
     public IReadOnlyList<ChecklistItem> RemainingItems { get; } =
     [
         new("Сертификат издателя", "Нужен собственный code-signing сертификат PFX/Windows Certificate Store с закрытым ключом; он не создаётся и не хранится в исходниках."),
-        new("Публичный канал обновлений", "Нужно разместить подписанный TornexVPN-Setup-2.0.4.exe и JSON-манифест на собственном HTTPS-домене/GitHub Releases, затем указать URL и thumbprint в настройках."),
+        new("Публичный канал обновлений", "Нужно разместить подписанный TornexVPN-Setup-2.1.0.exe и JSON-манифест на собственном HTTPS-домене/GitHub Releases, затем указать URL и thumbprint в настройках."),
         new("Сборка и системная приёмка Windows", "Требуется компиляция на Windows 10/11, проверка WFP на тестовой машине, TUN/DNS/IPv4/IPv6, sleep/resume, crash recovery и различные VPN-протоколы."),
         new("Подписание и распространение release", "В текущей среде нет твоего сертификата издателя, поэтому скрипт подписи готов, но готовый EXE/Setup не может быть выдан за подписанный.")
     ];
 
-    private const int ReleaseScopeTaskCount = 8; // source implementation scope; QA and publisher credentials are external gates.
+    private const int ReleaseScopeTaskCount = 9; // 8 core functions + the Android-style Windows UI; QA and publisher credentials remain external gates.
     public int ReleaseProgress => (int)Math.Round(Math.Min(ImplementedItems.Count, ReleaseScopeTaskCount) * 100d / ReleaseScopeTaskCount);
     public string ReleaseProgressText => $"{ReleaseProgress}%";
 
@@ -119,14 +122,20 @@ public partial class MainWindow : Window
             StartupDiagnostics.Write("MainWindow initialization: binding data and loading settings into UI.");
             LoadSettingsToUi();
             _selectedNode = _nodes.FirstOrDefault(n => n.Id == _snapshot.SelectedNodeId);
+            if (_selectedNode is not null)
+            {
+                NodesGrid.SelectedItem = _selectedNode;
+            }
             UpdateConnectionHeadline();
             UpdateServerCount();
             UpdateCoreStatus();
             _initialized = true;
-            AppendLog("Tornex VPN Windows 2.0.4 запущен.");
+            AppendLog("Tornex VPN Windows 2.1.0 запущен.");
             AppendLog("Локальное хранилище защищено DPAPI для текущей учётной записи Windows.");
             _subscriptionUpdateTimer.Tick += SubscriptionUpdateTimer_Tick;
             _ruleSetUpdateTimer.Tick += RuleSetUpdateTimer_Tick;
+            _connectionDurationTimer.Tick += (_, _) => RefreshConnectionDuration();
+            _connectionDurationTimer.Start();
             ConfigureSubscriptionUpdateTimer();
             ConfigureRuleSetUpdateTimer();
             StartupDiagnostics.Write("MainWindow initialization: configuring timers and tray icon.");
@@ -166,21 +175,24 @@ public partial class MainWindow : Window
         LogsPage.Visibility = page == "logs" ? Visibility.Visible : Visibility.Collapsed;
         PageTitle.Text = title;
         PageSubtitle.Text = subtitle;
+        SearchBox.Visibility = page == "servers" ? Visibility.Visible : Visibility.Collapsed;
         foreach (var button in new[] { NavHome, NavServers, NavSubs, NavRouting, NavSettings, NavRoadmap, NavLogs })
         {
-            button.Background = new SolidColorBrush(Color.FromRgb(23, 34, 56));
-            button.BorderBrush = (Brush)FindResource("BorderBrush2");
+            button.Background = new SolidColorBrush(Color.FromRgb(17, 22, 34));
+            button.BorderBrush = new SolidColorBrush(Color.FromRgb(32, 40, 57));
+            button.Foreground = (Brush)FindResource("MutedBrush");
         }
         var active = page switch { "home" => NavHome, "servers" => NavServers, "subscriptions" => NavSubs, "routing" => NavRouting, "settings" => NavSettings, "roadmap" => NavRoadmap, _ => NavLogs };
-        active.Background = new SolidColorBrush(Color.FromRgb(28, 48, 72));
-        active.BorderBrush = new SolidColorBrush(Color.FromRgb(45, 82, 103));
+        active.Background = new SolidColorBrush(Color.FromRgb(37, 33, 63));
+        active.BorderBrush = new SolidColorBrush(Color.FromRgb(90, 77, 138));
+        active.Foreground = (Brush)FindResource("AccentBrush");
         if (page == "servers") UpdateServerCount();
     }
 
-    private void NavHome_Click(object sender, RoutedEventArgs e) => Navigate("home", "Обзор", "Состояние соединения и быстрый доступ к серверам");
+    private void NavHome_Click(object sender, RoutedEventArgs e) => Navigate("home", "Главная", "Ваше подключение и конфигурации");
     private void NavServers_Click(object sender, RoutedEventArgs e) => Navigate("servers", "Серверы", "Импортируйте профили, управляйте узлами и выбирайте маршрут подключения");
-    private void NavSubs_Click(object sender, RoutedEventArgs e) => Navigate("subscriptions", "Подписки", "Управляйте источниками серверов и обновляйте их содержимое");
-    private void NavRouting_Click(object sender, RoutedEventArgs e) => Navigate("routing", "Маршрутизация", "Системный TUN и опциональный прокси Windows");
+    private void NavSubs_Click(object sender, RoutedEventArgs e) => Navigate("subscriptions", "Магазин", "Подписки и источники конфигураций");
+    private void NavRouting_Click(object sender, RoutedEventArgs e) => Navigate("routing", "Маршруты", "Правила трафика, приложения и удалённые Rule Sets");
     private void NavSettings_Click(object sender, RoutedEventArgs e) => Navigate("settings", "Настройки", "Параметры DNS, сетевого интерфейса и локального прокси");
     private void NavRoadmap_Click(object sender, RoutedEventArgs e) => Navigate("roadmap", "Готовность", "Прогресс реализации функций и оставшийся план Tornex VPN");
     private void NavLogs_Click(object sender, RoutedEventArgs e) => Navigate("logs", "Журнал событий", "События интерфейса и диагностика sing-box");
@@ -229,7 +241,7 @@ public partial class MainWindow : Window
             }
             return;
         }
-        var node = _selectedNode ?? NodesGrid.SelectedItem as NodeProfile ?? HomeNodesGrid.SelectedItem as NodeProfile;
+        var node = _selectedNode ?? NodesGrid.SelectedItem as NodeProfile;
         if (node is null)
         {
             MessageBox.Show(this, "Сначала выберите сервер.", "Tornex VPN", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -464,9 +476,16 @@ public partial class MainWindow : Window
                 ?? _nodes.FirstOrDefault(n => n.SubscriptionId == subscription.Id && string.Equals(n.Name, previouslySelected?.Name, StringComparison.OrdinalIgnoreCase))
                 ?? _nodes.FirstOrDefault(n => n.SubscriptionId == subscription.Id);
             NodesGrid.SelectedItem = _selectedNode;
-            HomeNodesGrid.SelectedItem = _selectedNode;
         }
-        RefreshNodeView(); UpdateServerCount();
+        else if (_selectedNode is null)
+        {
+            _selectedNode = _nodes.FirstOrDefault(n => n.SubscriptionId == subscription.Id) ?? _nodes.FirstOrDefault();
+            _snapshot.SelectedNodeId = _selectedNode?.Id;
+            NodesGrid.SelectedItem = _selectedNode;
+        }
+        RefreshNodeView();
+        UpdateConnectionHeadline();
+        UpdateServerCount();
         SubscriptionsGrid.Items.Refresh();
     }
 
@@ -487,12 +506,11 @@ public partial class MainWindow : Window
 
     private void NodesGrid_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
-        if (sender is System.Windows.Controls.DataGrid grid && grid.SelectedItem is NodeProfile node)
-        {
-            _selectedNode = node;
-            if (_snapshot is not null) _snapshot.SelectedNodeId = node.Id;
-            UpdateConnectionHeadline();
-        }
+        if (sender is not System.Windows.Controls.DataGrid grid || grid.SelectedItem is not NodeProfile node) return;
+        _selectedNode = node;
+        if (_snapshot is not null) _snapshot.SelectedNodeId = node.Id;
+        UpdateConnectionHeadline();
+        UpdateServerCount();
     }
 
     private void NodesGrid_DoubleClick(object sender, MouseButtonEventArgs e)
@@ -639,9 +657,9 @@ public partial class MainWindow : Window
         _selectedNode = fastest;
         _snapshot.SelectedNodeId = fastest.Id;
         NodesGrid.SelectedItem = fastest;
-        HomeNodesGrid.SelectedItem = fastest;
         SaveSnapshot();
         UpdateConnectionHeadline();
+        UpdateServerCount();
         FooterStatus.Text = $"Выбран {fastest.Name}: TCP connect {fastest.LastTcpLatencyMs} мс. Это не измерение VPN RTT.";
         AppendLog($"Выбран профиль с минимальным TCP connect-time: {fastest.Name} ({fastest.LastTcpLatencyMs} мс).");
     }
@@ -692,26 +710,48 @@ public partial class MainWindow : Window
         _nodes.Remove(node); _selectedNode = null; SaveSnapshot(); RefreshNodeView(); UpdateServerCount();
     }
 
-    private NodeProfile? SelectedGridNode() => NodesGrid.SelectedItem as NodeProfile ?? HomeNodesGrid.SelectedItem as NodeProfile ?? _selectedNode;
+    private NodeProfile? SelectedGridNode() => _selectedNode ?? NodesGrid.SelectedItem as NodeProfile;
 
     private void SearchBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e) => RefreshNodeView();
     private void RefreshNodeView() { _nodesView?.Refresh(); UpdateServerCount(); }
     private void UpdateServerCount()
     {
+        var favorites = _nodes.Count(n => n.Favorite);
         if (ServerCountText is not null)
-            ServerCountText.Text = $"{_nodes.Count} серверов · {_nodes.Count(n => n.Favorite)} в избранном";
+            ServerCountText.Text = $"{_nodes.Count} серверов · {favorites} в избранном";
+        if (HomeServerCountText is not null)
+            HomeServerCountText.Text = $"{_nodes.Count} конфигураций · {favorites} в избранном";
+        if (HomeServersStat is not null) HomeServersStat.Text = _nodes.Count.ToString(CultureInfo.InvariantCulture);
+        if (HomeSubscriptionsStat is not null) HomeSubscriptionsStat.Text = _subscriptions.Count.ToString(CultureInfo.InvariantCulture);
+        if (HomeFavoritesStat is not null) HomeFavoritesStat.Text = favorites.ToString(CultureInfo.InvariantCulture);
+
         if (ProbeAllButton is not null) ProbeAllButton.IsEnabled = _nodes.Count > 0 && !_engine.IsRunning && !_isProbingEndpoints;
         if (SelectFastestButton is not null) SelectFastestButton.IsEnabled = _nodes.Any(n => n.LastTcpLatencyMs.HasValue) && !_engine.IsRunning;
+        if (HomeAutoSelectButton is not null) HomeAutoSelectButton.IsEnabled = _nodes.Count > 0 && !_engine.IsRunning && !_isMeasuringVpnRtt;
+
         var visibleCount = _nodesView?.Cast<NodeProfile>().Count() ?? _nodes.Count;
         var noVisibleNodes = visibleCount == 0;
+        var hasSelected = _selectedNode is not null && _nodes.Any(n => n.Id == _selectedNode.Id);
+
+        if (HomeSelectedCard is not null)
+            HomeSelectedCard.Visibility = hasSelected ? Visibility.Visible : Visibility.Collapsed;
         if (HomeEmptyState is not null)
         {
-            HomeEmptyState.Visibility = noVisibleNodes ? Visibility.Visible : Visibility.Collapsed;
-            HomeEmptyTitle.Text = _nodes.Count == 0 ? "Список серверов пока пуст" : "По текущему поиску серверы не найдены";
-            HomeEmptySubtitle.Text = _nodes.Count == 0
-                ? "Добавьте ссылку, файл конфигурации или HTTPS-подписку."
-                : "Очистите строку поиска на вкладке «Серверы» или измените запрос.";
+            HomeEmptyState.Visibility = hasSelected ? Visibility.Collapsed : Visibility.Visible;
+            if (_nodes.Count == 0)
+            {
+                HomeEmptyTitle.Text = "Серверов пока нет";
+                HomeEmptySubtitle.Text = "Добавьте ссылку, подписку или файл конфигурации.";
+            }
+            else
+            {
+                HomeEmptyTitle.Text = "Сервер не выбран";
+                HomeEmptySubtitle.Text = "Выберите конфигурацию во вкладке «Серверы», чтобы подключиться или проверить её.";
+            }
         }
+        if (HomeSubscriptionsEmpty is not null)
+            HomeSubscriptionsEmpty.Visibility = _subscriptions.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
         if (ServersEmptyState is not null)
         {
             ServersEmptyState.Visibility = noVisibleNodes ? Visibility.Visible : Visibility.Collapsed;
@@ -720,8 +760,30 @@ public partial class MainWindow : Window
                 ? "Вставьте VLESS/VMess/Trojan-ссылку, импортируйте файл или добавьте подписку."
                 : "Измените поисковый запрос или очистите поле поиска.";
         }
-        if (SubscriptionsEmptyState is not null)
-            SubscriptionsEmptyState.Visibility = _subscriptions.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        UpdateHomeSelectedCard();
+    }
+
+    private void UpdateHomeSelectedCard()
+    {
+        if (HomeSelectedName is null) return;
+        var preferredNode = _engine.IsRunning && _activeNode is not null ? _activeNode : _selectedNode;
+        var node = preferredNode is not null ? _nodes.FirstOrDefault(n => n.Id == preferredNode.Id) : null;
+        if (node is null)
+        {
+            HomeSelectedName.Text = "Выберите конфигурацию";
+            HomeSelectedEndpoint.Text = "—";
+            HomeSelectedProtocol.Text = "VPN";
+            HomeSelectedTcpText.Text = "Проверка не выполнялась";
+            HomeSelectedVpnRttText.Text = "—";
+            return;
+        }
+
+        HomeSelectedName.Text = node.Name;
+        HomeSelectedEndpoint.Text = node.Endpoint;
+        HomeSelectedProtocol.Text = node.Protocol.ToUpperInvariant();
+        HomeSelectedTcpText.Text = node.TcpLatencyDisplay;
+        HomeSelectedVpnRttText.Text = node.VpnRttDisplay;
     }
 
     private void LoadSettingsToUi()
@@ -1015,7 +1077,6 @@ public partial class MainWindow : Window
             LoadSettingsToUi();
             _selectedNode = _nodes.FirstOrDefault(n => n.Id == _snapshot.SelectedNodeId);
             NodesGrid.SelectedItem = _selectedNode;
-            HomeNodesGrid.SelectedItem = _selectedNode;
             RefreshNodeView();
             UpdateServerCount();
             SaveSnapshot();
@@ -1280,7 +1341,8 @@ public partial class MainWindow : Window
         CoreStatusText.Text = !installed ? "Ядро не установлено" : detected is null ? "Ядро найдено, проверка не пройдена" : detected;
         var xray = _xrayCoreInstaller.IsInstalled ? _xrayCoreInstaller.GetInstalledVersion() : null;
         CoreVersionText.Text = (!installed ? "sing-box: нет" : "sing-box: " + (detected ?? "ошибка")) + Environment.NewLine + "Xray: " + (xray ?? "не установлен");
-        CoreDot.Fill = detected is not null ? new SolidColorBrush(Color.FromRgb(66, 220, 203)) : new SolidColorBrush(Color.FromRgb(209, 147, 73));
+        CoreDot.Fill = detected is not null ? new SolidColorBrush(Color.FromRgb(52, 211, 153)) : new SolidColorBrush(Color.FromRgb(209, 147, 73));
+        if (CoreDockDot is not null) CoreDockDot.Fill = CoreDot.Fill;
         InstallCoreButton.Content = installed ? "↻  Переустановить ядро" : "↓  Установить ядро";
         UpdateConnectionHeadline();
     }
@@ -1370,6 +1432,7 @@ public partial class MainWindow : Window
 
         _isMeasuringVpnRtt = true;
         MeasureVpnRttButton.IsEnabled = false;
+        if (HomeAutoSelectButton is not null) HomeAutoSelectButton.IsEnabled = false;
         var candidates = _nodes.ToArray();
         var completed = 0;
         var successful = 0;
@@ -1432,7 +1495,6 @@ public partial class MainWindow : Window
             _selectedNode = fastest;
             _snapshot.SelectedNodeId = fastest.Id;
             NodesGrid.SelectedItem = fastest;
-            HomeNodesGrid.SelectedItem = fastest;
             UpdateConnectionHeadline();
             FooterStatus.Text = $"Лучший VPN RTT: {fastest.Name} · {fastest.LastVpnRttMs} мс. Успешно {successful}/{completed}.";
             AppendLog($"Автовыбор завершён: {fastest.Name} ({fastest.LastVpnRttMs} мс), успешных {successful}/{completed}.");
@@ -1448,6 +1510,8 @@ public partial class MainWindow : Window
         {
             _isMeasuringVpnRtt = false;
             MeasureVpnRttButton.IsEnabled = !_engine.IsRunning && _nodes.Count > 0;
+            if (HomeAutoSelectButton is not null) HomeAutoSelectButton.IsEnabled = !_engine.IsRunning && _nodes.Count > 0;
+            UpdateServerCount();
             SafeRestoreSystemProxy();
         }
     }
@@ -1511,37 +1575,68 @@ public partial class MainWindow : Window
 
     private void UpdateConnectionUi(bool connected, NodeProfile? node)
     {
-        ConnectButton.Content = connected ? "Отключиться" : "Подключиться";
+        if (connected) _connectionStartedAt ??= DateTimeOffset.Now;
+        else _connectionStartedAt = null;
+        ConnectButton.Content = connected ? "Ⅱ" : "⏻";
+        ConnectButton.ToolTip = connected ? "Отключить VPN" : "Подключить VPN";
+        ConnectButton.Background = connected
+            ? new SolidColorBrush(Color.FromRgb(52, 211, 153))
+            : new SolidColorBrush(Color.FromRgb(139, 123, 255));
+        ConnectButton.BorderBrush = ConnectButton.Background;
+        ConnectionStateText.Text = connected ? "Подключено" : "Не подключено";
+        ConnectionStateText.Foreground = connected
+            ? new SolidColorBrush(Color.FromRgb(52, 211, 153))
+            : new SolidColorBrush(Color.FromRgb(242, 243, 248));
         TrafficCheckButton.IsEnabled = connected;
         ProbeAllButton.IsEnabled = !connected && _nodes.Count > 0 && !_isProbingEndpoints;
         SelectFastestButton.IsEnabled = !connected && _nodes.Any(n => n.LastTcpLatencyMs.HasValue);
         MeasureVpnRttButton.IsEnabled = !connected && _nodes.Count > 0 && !_isMeasuringVpnRtt;
-        ConnectionHeadline.Text = connected ? "Туннель запущен." : "Ваше подключение.\nВаши правила.";
-        ConnectionDescription.Text = connected ? $"Активный профиль: {node?.Name ?? "выбранный сервер"}. Проверьте прохождение трафика отдельным тестом." : "Выберите сервер и запустите туннель.";
-        SidebarStatusText.Text = connected ? "Ядро запущено" : "Не подключено";
-        SidebarStatusDot.Fill = connected ? new SolidColorBrush(Color.FromRgb(66, 220, 203)) : new SolidColorBrush(Color.FromRgb(131, 146, 168));
-        UpdateConnectionHeadline();
+        if (HomeAutoSelectButton is not null) HomeAutoSelectButton.IsEnabled = !connected && _nodes.Count > 0 && !_isMeasuringVpnRtt;
+        SidebarStatusText.Text = connected ? "ONLINE" : "OFFLINE";
+        SidebarStatusDot.Fill = connected ? new SolidColorBrush(Color.FromRgb(52, 211, 153)) : new SolidColorBrush(Color.FromRgb(131, 146, 168));
+        RefreshConnectionDuration();
+        if (connected)
+        {
+            ConnectionHeadline.Text = node?.Name ?? "Туннель активен";
+            ConnectionDescription.Text = node is null ? "Системный туннель sing-box запущен." : $"{node.Protocol} · {node.Endpoint}";
+        }
+        else UpdateConnectionHeadline();
         UpdateTrayMenu();
+    }
+
+    private void RefreshConnectionDuration()
+    {
+        if (ConnectionDurationText is null) return;
+        if (!_engine.IsRunning || _connectionStartedAt is null)
+        {
+            ConnectionDurationText.Text = "—";
+            return;
+        }
+        var elapsed = DateTimeOffset.Now - _connectionStartedAt.Value;
+        ConnectionDurationText.Text = elapsed.TotalHours >= 100
+            ? $"{(int)elapsed.TotalDays:00}:{elapsed.Hours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}"
+            : $"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
     }
 
     private void UpdateConnectionHeadline()
     {
+        UpdateHomeSelectedCard();
         if (_engine.IsRunning) return;
+        var node = _selectedNode;
         if (!_coreInstaller.IsInstalled)
         {
-            ConnectionHeadline.Text = "Настройте Tornex VPN.";
-            ConnectionDescription.Text = "Шаг 1. Установите sing-box. Шаг 2. Добавьте сервер или HTTPS-подписку.";
+            ConnectionHeadline.Text = "Ядро не установлено";
+            ConnectionDescription.Text = "Установите sing-box, чтобы запускать системный TUN.";
             return;
         }
-        var node = _selectedNode;
         if (node is null)
         {
-            ConnectionHeadline.Text = "Добавьте первый сервер.";
-            ConnectionDescription.Text = "Вставьте VLESS/VMess/Trojan-ссылку, импортируйте конфигурацию или добавьте подписку.";
+            ConnectionHeadline.Text = "Выберите конфигурацию";
+            ConnectionDescription.Text = "Импортируйте ссылку, файл или HTTPS-подписку.";
             return;
         }
-        ConnectionHeadline.Text = "Ваше подключение.\nВаши правила.";
-        ConnectionDescription.Text = $"Выбран сервер: {node.Name} · {node.Endpoint}";
+        ConnectionHeadline.Text = node.Name;
+        ConnectionDescription.Text = $"{node.Protocol} · {node.Endpoint}";
     }
 
     private async void TrafficCheck_Click(object sender, RoutedEventArgs e)
@@ -1626,6 +1721,7 @@ public partial class MainWindow : Window
             _ruleSetUpdateCts?.Cancel();
             _subscriptionUpdateTimer.Stop();
             _ruleSetUpdateTimer.Stop();
+            _connectionDurationTimer.Stop();
             await _engine.StopAsync();
             _trafficMonitor.Stop();
             SafeRestoreSystemProxy();

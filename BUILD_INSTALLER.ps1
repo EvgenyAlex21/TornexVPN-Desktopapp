@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $project = Join-Path $root 'src\TornexVPN.Desktop\TornexVPN.Desktop.csproj'
 $publish = Join-Path $root 'publish\win-x64'
@@ -48,7 +48,7 @@ if (-not $iscc) { throw 'Не найден Inno Setup 6 (ISCC.exe). Устано
 Push-Location $root
 try { & $iscc 'TornexVPN.iss' } finally { Pop-Location }
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup завершился с кодом $LASTEXITCODE" }
-$setup = Join-Path $dist 'TornexVPN-Setup-2.0.4.exe'
+$setup = Join-Path $dist 'TornexVPN-Setup-2.1.0.exe'
 if (-not (Test-Path $setup)) { throw "Установщик не найден: $setup" }
 
 if ($shouldSign) {

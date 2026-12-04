@@ -3,14 +3,14 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              >
   <Application.Resources>
-    <Color x:Key="BgColor">#0A1020</Color>
-    <Color x:Key="PanelColor">#111A2D</Color>
-    <Color x:Key="PanelAltColor">#172238</Color>
-    <Color x:Key="BorderColor">#263650</Color>
-    <Color x:Key="AccentColor">#42DCCB</Color>
-    <Color x:Key="Accent2Color">#8065F5</Color>
-    <Color x:Key="TextColor">#F3F6FC</Color>
-    <Color x:Key="MutedColor">#A7B6CC</Color>
+    <Color x:Key="BgColor">#07080D</Color>
+    <Color x:Key="PanelColor">#11131C</Color>
+    <Color x:Key="PanelAltColor">#181B27</Color>
+    <Color x:Key="BorderColor">#242839</Color>
+    <Color x:Key="AccentColor">#8B7BFF</Color>
+    <Color x:Key="Accent2Color">#22D3EE</Color>
+    <Color x:Key="TextColor">#F2F3F8</Color>
+    <Color x:Key="MutedColor">#8A90A6</Color>
     <SolidColorBrush x:Key="BgBrush" Color="{StaticResource BgColor}" />
     <SolidColorBrush x:Key="PanelBrush" Color="{StaticResource PanelColor}" />
     <SolidColorBrush x:Key="PanelAltBrush" Color="{StaticResource PanelAltColor}" />
@@ -50,7 +50,7 @@
               <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" RecognizesAccessKey="True" />
             </Border>
             <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="root" Property="BorderBrush" Value="{StaticResource AccentBrush}"/><Setter TargetName="root" Property="Background" Value="#203149"/></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="root" Property="BorderBrush" Value="{StaticResource AccentBrush}"/><Setter TargetName="root" Property="Background" Value="#25213F"/></Trigger>
               <Trigger Property="IsPressed" Value="True"><Setter TargetName="root" Property="Opacity" Value="0.82"/></Trigger>
               <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="root" Property="BorderBrush" Value="{StaticResource AccentBrush}"/></Trigger>
               <Trigger Property="IsEnabled" Value="False"><Setter TargetName="root" Property="Opacity" Value="0.42"/></Trigger>
@@ -71,13 +71,13 @@
       </Setter>
     </Style>
     <Style TargetType="TextBox">
-      <Setter Property="Background" Value="#0C1528" />
+      <Setter Property="Background" Value="#0D1019" />
       <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
       <Setter Property="BorderBrush" Value="{StaticResource BorderBrush2}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Padding" Value="10,8" />
       <Setter Property="CaretBrush" Value="{StaticResource AccentBrush}" />
-      <Setter Property="SelectionBrush" Value="#355D78" />
+      <Setter Property="SelectionBrush" Value="#57488F" />
       <Setter Property="FontSize" Value="12" />
     </Style>
     <Style TargetType="CheckBox">
@@ -86,7 +86,7 @@
       <Setter Property="VerticalContentAlignment" Value="Center" />
     </Style>
     <Style TargetType="PasswordBox">
-      <Setter Property="Background" Value="#0C1528" />
+      <Setter Property="Background" Value="#0D1019" />
       <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
       <Setter Property="BorderBrush" Value="{StaticResource BorderBrush2}" />
       <Setter Property="BorderThickness" Value="1" />
@@ -105,8 +105,8 @@
               <ContentPresenter VerticalAlignment="Center" />
             </Border>
             <ControlTemplate.Triggers>
-              <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="itemBorder" Property="Background" Value="#203B55"/></Trigger>
-              <Trigger Property="IsSelected" Value="True"><Setter TargetName="itemBorder" Property="Background" Value="#25465C"/><Setter Property="TextElement.Foreground" Value="{StaticResource AccentBrush}"/></Trigger>
+              <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="itemBorder" Property="Background" Value="#2A2449"/></Trigger>
+              <Trigger Property="IsSelected" Value="True"><Setter TargetName="itemBorder" Property="Background" Value="#332B5A"/><Setter Property="TextElement.Foreground" Value="{StaticResource AccentBrush}"/></Trigger>
               <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -114,7 +114,7 @@
       </Setter>
     </Style>
     <Style TargetType="ComboBox">
-      <Setter Property="Background" Value="#0C1528" />
+      <Setter Property="Background" Value="#0D1019" />
       <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
       <Setter Property="BorderBrush" Value="{StaticResource BorderBrush2}" />
       <Setter Property="BorderThickness" Value="1" />
@@ -156,8 +156,8 @@
     <Style TargetType="DataGrid">
       <Setter Property="Background" Value="{StaticResource PanelBrush}" />
       <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
-      <Setter Property="RowBackground" Value="#111A2D" />
-      <Setter Property="AlternatingRowBackground" Value="#142039" />
+      <Setter Property="RowBackground" Value="#11131C" />
+      <Setter Property="AlternatingRowBackground" Value="#151A27" />
       <Setter Property="GridLinesVisibility" Value="None" />
       <Setter Property="HeadersVisibility" Value="Column" />
       <Setter Property="BorderThickness" Value="0" />
@@ -171,7 +171,7 @@
       <Setter Property="VerticalGridLinesBrush" Value="Transparent" />
     </Style>
     <Style TargetType="DataGridColumnHeader">
-      <Setter Property="Background" Value="#1A2942" />
+      <Setter Property="Background" Value="#171B29" />
       <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
       <Setter Property="BorderThickness" Value="0" />
       <Setter Property="Padding" Value="12,0" />
@@ -179,11 +179,11 @@
     </Style>
     <Style TargetType="DataGridRow">
       <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
-      <Setter Property="Background" Value="#111A2D" />
+      <Setter Property="Background" Value="#11131C" />
       <Setter Property="BorderThickness" Value="0" />
       <Style.Triggers>
-        <Trigger Property="AlternationIndex" Value="1"><Setter Property="Background" Value="#142039"/></Trigger>
-        <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="#25435A"/><Setter Property="Foreground" Value="White"/></Trigger>
+        <Trigger Property="AlternationIndex" Value="1"><Setter Property="Background" Value="#151A27"/></Trigger>
+        <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="#2B2550"/><Setter Property="Foreground" Value="White"/></Trigger>
       </Style.Triggers>
     </Style>
     <Style TargetType="DataGridCell">
@@ -193,7 +193,7 @@
       <Setter Property="Padding" Value="10,0" />
       <Setter Property="VerticalContentAlignment" Value="Center" />
       <Style.Triggers>
-        <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="#25435A"/><Setter Property="Foreground" Value="White"/></Trigger>
+        <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="#2B2550"/><Setter Property="Foreground" Value="White"/></Trigger>
       </Style.Triggers>
     </Style>
   </Application.Resources>
