@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet('win-x64')]
     [string]$RuntimeIdentifier = 'win-x64',
