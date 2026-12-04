@@ -47,18 +47,109 @@ public sealed partial class MainWindow : Window
         StartupLog.Write("MainWindow: вход в конструктор.");
         InitializeComponent();
         StartupLog.Write("MainWindow: InitializeComponent завершён.");
+
         _store = store;
+        StartupLog.Write("MainWindow: SecureProfileStore назначен.");
         _engine = engine;
+        StartupLog.Write("MainWindow: SingBoxEngine назначен.");
         _snapshot = snapshot;
         _startupError = startupError;
         _engineStatus = engine.Status;
+        StartupLog.Write("MainWindow: зависимости и состояние назначены.");
+
         Title = "Tornex VPN";
-        BuildShell();
-        StartupLog.Write("MainWindow: BuildShell завершён.");
+        // Keep the constructor intentionally lightweight. The previous version built the
+        // entire visual tree before the desktop lifetime could show the window. If any
+        // control/resource initialization stalled, Windows displayed no window at all.
+        Content = CreateStartupPlaceholder();
         _engine.StatusChanged += OnEngineStatusChanged;
         _engine.LogLine += OnEngineLogLine;
         if (_startupError is not null)
             _messageLine.Text = "Хранилище не открыто: " + _startupError;
+        StartupLog.Write("MainWindow: конструктор завершён; показано стартовое содержимое.");
+    }
+
+    private static Control CreateStartupPlaceholder()
+    {
+        var title = new TextBlock
+        {
+            Text = "Tornex VPN",
+            FontSize = 28,
+            FontWeight = FontWeight.Bold,
+            Foreground = Brush(Ink),
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        var subtitle = new TextBlock
+        {
+            Text = "Инициализация интерфейса…",
+            FontSize = 13,
+            Foreground = Brush(Muted),
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        var stack = new StackPanel
+        {
+            Spacing = 10,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { title, subtitle }
+        };
+        return new Grid { Background = Brush(Bg), Children = { stack } };
+    }
+
+    /// <summary>
+    /// Builds the full desktop interface only after the native window has been shown.
+    /// This keeps startup failures visible and makes each initialization stage traceable.
+    /// </summary>
+    public bool InitializeShell()
+    {
+        StartupLog.Write("MainWindow.InitializeShell: начало построения интерфейса.");
+        try
+        {
+            BuildShell();
+            StartupLog.Write("MainWindow.InitializeShell: интерфейс построен.");
+            if (_startupError is not null)
+                _messageLine.Text = "Хранилище не открыто: " + _startupError;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            StartupLog.Write("Ошибка построения интерфейса MainWindow", ex);
+            Content = CreateStartupErrorContent(ex);
+            return false;
+        }
+    }
+
+    private static Control CreateStartupErrorContent(Exception ex)
+    {
+        var stack = new StackPanel
+        {
+            Margin = new Thickness(28),
+            Spacing = 12,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        stack.Children.Add(new TextBlock
+        {
+            Text = "Не удалось построить интерфейс Tornex VPN",
+            FontSize = 22,
+            FontWeight = FontWeight.Bold,
+            Foreground = Brush(Red),
+            TextWrapping = TextWrapping.Wrap
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = ex.Message,
+            FontSize = 13,
+            Foreground = Brush(Ink),
+            TextWrapping = TextWrapping.Wrap
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = "Подробности записаны в startup.log в каталоге AppData\\Local\\TornexVPN.",
+            FontSize = 11,
+            Foreground = Brush(Muted),
+            TextWrapping = TextWrapping.Wrap
+        });
+        return new Grid { Background = Brush(Bg), Children = { stack } };
     }
 
     public void SetStartupLoading()
@@ -87,6 +178,7 @@ public sealed partial class MainWindow : Window
 
     private void BuildShell()
     {
+        StartupLog.Write("BuildShell: этап A — создание корневой сетки.");
         var root = new Grid
         {
             Background = Brush(Bg),
@@ -97,7 +189,11 @@ public sealed partial class MainWindow : Window
             }
         };
 
+        StartupLog.Write("BuildShell: этап B — корневая сетка создана; подготовка логотипа.");
         var railContent = new StackPanel { Spacing = 7, Margin = new Thickness(5, 10, 5, 10) };
+        StartupLog.Write("BuildShell: перед декодированием логотипа.");
+        var logoImage = LoadLogo();
+        StartupLog.Write($"BuildShell: логотип обработан (есть изображение: {logoImage is not null}).");
         var logo = new Border
         {
             Width = 48, Height = 48, CornerRadius = new CornerRadius(15),
@@ -107,7 +203,7 @@ public sealed partial class MainWindow : Window
                 EndPoint = new RelativePoint(1, 1, RelativeUnit.Relative),
                 GradientStops = [new GradientStop(Violet, 0), new GradientStop(Cyan, 1)]
             },
-            Child = new Image { Source = LoadLogo(), Width = 34, Height = 34, Stretch = Stretch.Uniform }
+            Child = new Image { Source = logoImage, Width = 34, Height = 34, Stretch = Stretch.Uniform }
         };
         railContent.Children.Add(Center(logo));
         railContent.Children.Add(new Border { Height = 1, Background = Brush(Line), Margin = new Thickness(5, 6, 5, 7) });
@@ -144,6 +240,7 @@ public sealed partial class MainWindow : Window
             _navHost.Children.Add(button);
         }
         railContent.Children.Add(_navHost);
+        StartupLog.Write("BuildShell: этап C — панель навигации создана.");
         var rail = new Border
         {
             Background = Brush(Color.Parse("#F2141622")),
@@ -155,6 +252,7 @@ public sealed partial class MainWindow : Window
         };
         Grid.SetColumn(rail, 0);
         root.Children.Add(rail);
+        StartupLog.Write("BuildShell: этап D — боковая панель добавлена.");
 
         var content = new Grid { RowDefinitions = new RowDefinitions { new RowDefinition(GridLength.Auto), new RowDefinition(1, GridUnitType.Star) } };
         var header = new Grid
@@ -187,9 +285,13 @@ public sealed partial class MainWindow : Window
         content.Children.Add(scroll);
         Grid.SetColumn(content, 1);
         root.Children.Add(content);
+        StartupLog.Write("BuildShell: этап E — центральная область добавлена.");
         Content = root;
+        StartupLog.Write("BuildShell: этап F — корневое содержимое назначено; построение главной страницы.");
         Navigate("home");
+        StartupLog.Write("BuildShell: этап G — главная страница построена; обновление статуса.");
         UpdateGlobalStatus();
+        StartupLog.Write("BuildShell: этап H — завершено.");
     }
 
     private static IImage? LoadLogo()
@@ -205,6 +307,7 @@ public sealed partial class MainWindow : Window
 
     private void Navigate(string page)
     {
+        StartupLog.Write($"Navigate: начало построения раздела '{page}'.");
         _page = page;
         foreach (var pair in _navButtons)
         {
@@ -218,8 +321,13 @@ public sealed partial class MainWindow : Window
             case "store": BuildStorePage(); break;
             case "routes": BuildRoutesPage(); break;
             case "settings": BuildSettingsPage(); break;
-            default: BuildHomePage(); break;
+            default:
+                StartupLog.Write("Navigate: вызов BuildHomePage.");
+                BuildHomePage();
+                StartupLog.Write("Navigate: BuildHomePage завершён.");
+                break;
         }
+        StartupLog.Write($"Navigate: раздел '{page}' построен; элементов: {_pageHost.Children.Count}.");
     }
 
     private void BuildHomePage()
@@ -1146,9 +1254,9 @@ public sealed partial class MainWindow : Window
         Padding = new Thickness(padding), Child = child
     };
 
-    private static Button ActionButton(string text, Action onClick, bool primary, bool compact = false)
+    private static Button CreateActionButton(string text, bool primary, bool compact)
     {
-        var button = new Button
+        return new Button
         {
             Content = text,
             Padding = compact ? new Thickness(10, 7) : new Thickness(16, 11),
@@ -1166,13 +1274,32 @@ public sealed partial class MainWindow : Window
             HorizontalContentAlignment = HorizontalAlignment.Center,
             VerticalContentAlignment = VerticalAlignment.Center
         };
+    }
+
+    private static Button ActionButton(string text, Action onClick, bool primary, bool compact = false)
+    {
+        var button = CreateActionButton(text, primary, compact);
         button.Click += (_, _) => onClick();
         return button;
     }
 
     private static Button ActionButton(string text, Func<Task> onClick, bool primary, bool compact = false)
     {
-        return ActionButton(text, () => _ = onClick(), primary, compact);
+        // Do not delegate through the ActionButton overloads: an expression lambda
+        // returning Task can bind to Func<Task> again and recurse until StackOverflow.
+        var button = CreateActionButton(text, primary, compact);
+        button.Click += async (_, _) =>
+        {
+            try
+            {
+                await onClick();
+            }
+            catch (Exception ex)
+            {
+                StartupLog.Write($"Ошибка обработчика кнопки '{text}'", ex);
+            }
+        };
+        return button;
     }
 
     private static Control Center(Control child) => new Grid { HorizontalAlignment = HorizontalAlignment.Center, Children = { child } };

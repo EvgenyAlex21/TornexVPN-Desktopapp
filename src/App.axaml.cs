@@ -39,7 +39,6 @@ public sealed partial class App : Application
 
                 window.Opened += (_, _) => StartupLog.Write($"Событие MainWindow.Opened. IsVisible={window.IsVisible}; Bounds={window.Bounds}; ClientSize={window.ClientSize}.");
                 window.Closed += (_, _) => StartupLog.Write("Событие MainWindow.Closed.");
-                window.SetStartupLoading();
                 desktop.MainWindow = window;
                 StartupLog.Write("MainWindow назначено в desktop.MainWindow.");
 
@@ -56,18 +55,32 @@ public sealed partial class App : Application
                 base.OnFrameworkInitializationCompleted();
                 StartupLog.Write($"base.OnFrameworkInitializationCompleted завершён. IsVisible={window.IsVisible}.");
 
-                // Explicit Show/Activate is intentional: it makes window visibility observable
-                // in the log and avoids depending solely on implicit lifetime window display.
+                // Show the lightweight placeholder before building the full visual tree.
+                // The old constructor built every control before the native window existed,
+                // so a stall inside BuildShell looked like a silent process with no window.
                 if (!window.IsVisible)
                 {
                     StartupLog.Write("Окно ещё не видимо — выполняется явный Show().");
                     window.Show();
                 }
-                window.WindowState = WindowState.Normal;
+                window.WindowState = Avalonia.Controls.WindowState.Normal;
                 window.Activate();
                 StartupLog.Write($"Show/Activate выполнены. IsVisible={window.IsVisible}; Bounds={window.Bounds}.");
 
-                _ = LoadSnapshotAndInitializeWindowAsync(window, snapshot);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    StartupLog.Write("UI callback: запуск построения основного интерфейса.");
+                    if (window.InitializeShell())
+                    {
+                        window.SetStartupLoading();
+                        StartupLog.Write("UI callback: интерфейс подготовлен; запуск загрузки хранилища.");
+                        _ = LoadSnapshotAndInitializeWindowAsync(window, snapshot);
+                    }
+                    else
+                    {
+                        StartupLog.Write("UI callback: построение интерфейса завершилось ошибкой; загрузка хранилища пропущена.");
+                    }
+                }, DispatcherPriority.Background);
                 return;
             }
 
