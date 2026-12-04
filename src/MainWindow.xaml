@@ -382,10 +382,10 @@
               <TextBlock Text="ГОТОВНОСТЬ РЕАЛИЗАЦИИ ФУНКЦИЙ" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
               <Grid Margin="0,12,0,7">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <TextBlock Text="Этап 2.0.3 · Полный функциональный объём" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" />
-                <TextBlock Grid.Column="1" Text="{Binding ReleaseProgressText}" FontSize="25" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" HorizontalAlignment="Right" />
+                <TextBlock Text="Этап 2.0.4 · Полный функциональный объём" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1" Text="{Binding ReleaseProgressText, Mode=OneWay}" FontSize="25" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" HorizontalAlignment="Right" />
               </Grid>
-              <ProgressBar x:Name="ImplementationProgressBar" Height="13" Minimum="0" Maximum="100" Value="{Binding ReleaseProgress}" Foreground="{StaticResource AccentBrush}" Background="#263650" BorderThickness="0" />
+              <ProgressBar x:Name="ImplementationProgressBar" Height="13" Minimum="0" Maximum="100" Value="{Binding ReleaseProgress, Mode=OneWay}" Foreground="{StaticResource AccentBrush}" Background="#263650" BorderThickness="0" />
               <TextBlock Text="100% означает, что весь согласованный функциональный объём внесён в исходники и release-инструменты. Проверка на Windows, реальный сертификат издателя и публикация update manifest — внешние этапы; они не скрываются и не входят в процент реализации." Margin="0,10,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" />
             </StackPanel>
           </Border>
@@ -451,7 +451,7 @@
       <Border Grid.Row="2" Background="#0E192B" CornerRadius="9" Padding="10,7" Margin="0,13,0,0">
         <Grid>
           <TextBlock x:Name="FooterStatus" Text="Готово" FontSize="10" Foreground="{StaticResource MutedBrush}" />
-          <TextBlock Text="TUN: sing-box · Windows · v2.0.3" FontSize="10" Foreground="#64758F" HorizontalAlignment="Right" />
+          <TextBlock Text="TUN: sing-box · Windows · v2.0.4" FontSize="10" Foreground="#64758F" HorizontalAlignment="Right" />
         </Grid>
       </Border>
     </Grid>
