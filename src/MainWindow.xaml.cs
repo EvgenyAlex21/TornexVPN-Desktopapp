@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Net;
 using System.Windows;
 using System.Windows.Data;
 using System.Windows.Input;
@@ -22,6 +23,10 @@ public partial class MainWindow : Window
 {
     private readonly EncryptedStore _store = new();
     private readonly CoreInstaller _coreInstaller = new();
+    private readonly XrayCoreInstaller _xrayCoreInstaller = new();
+    private readonly RemoteRuleSetService _remoteRuleSetService = new();
+    private readonly TrafficMonitorService _trafficMonitor = new();
+    private readonly UpdateService _updateService = new();
     private readonly SubscriptionService _subscriptionsService = new();
     private readonly EndpointProbeService _endpointProbe = new();
     private readonly TunnelDiagnosticsService _tunnelDiagnostics = new();
@@ -34,13 +39,17 @@ public partial class MainWindow : Window
     private bool _allowClose;
     private bool _isClosing;
     private bool _isProbingEndpoints;
+    private bool _isMeasuringVpnRtt;
     private bool _isAutoUpdatingSubscriptions;
+    private bool _isAutoUpdatingRuleSets;
     private bool _forceExit;
     private Forms.NotifyIcon? _trayIcon;
     private Forms.ToolStripMenuItem? _trayConnectionItem;
     private Drawing.Icon? _trayDrawingIcon;
     private readonly DispatcherTimer _subscriptionUpdateTimer = new() { Interval = TimeSpan.FromMinutes(15) };
+    private readonly DispatcherTimer _ruleSetUpdateTimer = new() { Interval = TimeSpan.FromMinutes(15) };
     private CancellationTokenSource? _subscriptionUpdateCts;
+    private CancellationTokenSource? _ruleSetUpdateCts;
     private NodeProfile? _activeNode;
     private CancellationTokenSource? _reconnectCts;
     private string _currentPage = "home";
@@ -51,28 +60,25 @@ public partial class MainWindow : Window
 
     public IReadOnlyList<ChecklistItem> ImplementedItems { get; } =
     [
-        new("Системный трей", "Сворачивание окна, восстановление из значка и меню управления VPN."),
-        new("Управление туннелем из трея", "Отключение VPN и безопасный выход с остановкой sing-box и восстановлением proxy."),
-        new("Автозапуск вместе с Windows", "Регистрация через Планировщик заданий с повышенными правами вместо UAC на каждом входе."),
-        new("Автообновление подписок", "Периодическое обновление подписок, пока приложение работает в окне или трее."),
-        new("Настраиваемый интервал", "Период 6, 12, 24 или 48 часов и сохранение времени последнего запуска."),
-        new("Информация о лимитах подписки", "Отображение использованного трафика, общего лимита и срока действия из subscription-userinfo."),
-        new("Экран готовности и чек-лист", "Отдельный раздел с процентом задач разработки и списком оставшихся возможностей."),
-        new("Совместимость настроек", "Новые параметры имеют значения по умолчанию и не требуют ручной миграции старого vault.")
+        new("Windows Kill Switch через WFP", "Постоянные IPv4/IPv6 ALE_AUTH_CONNECT block filters, разрешения Tornex/sing-box/Xray/loopback и команда аварийного восстановления.") ,
+        new("Удалённые Rule Sets", "HTTPS-загрузка, проверка binary/source, SHA-256, atomic replace, расписание и подключение локальных наборов к route rules."),
+        new("Настоящий VPN RTT", "Последовательный запуск каждого профиля как системного TUN и измерение HTTPS round-trip через Windows network stack с фиксацией внешнего IP."),
+        new("Живая статистика трафика", "Локальный WebSocket Clash API /traffic, скорость upload/download и интегрированные счётчики сессии."),
+        new("QR-импорт и экспорт", "Чтение QR из PNG/JPEG/BMP и экспорт выбранного профиля в PNG QR.") ,
+        new("Xray transport bridge", "Xray-core sidecar для XHTTP/splithttp и KCP; Xray JSON сохраняется как нативная конфигурация и проксируется через локальный SOCKS в sing-box TUN."),
+        new("Установщик Windows", "Inno Setup x64, elevated install, ярлыки, обновление приложения и снятие WFP-фильтров при удалении."),
+        new("Проверяемый канал обновлений", "HTTPS manifest, SHA-256, закреплённый Authenticode thumbprint, проверка подписи и запуск обновляющего установщика.")
     ];
 
     public IReadOnlyList<ChecklistItem> RemainingItems { get; } =
     [
-        new("Удалённые rule-set", "Экран источников, безопасная загрузка .srs, проверка и обновление наборов правил."),
-        new("Отдельный Windows Kill Switch", "Независимые правила WFP/Firewall с безопасным восстановлением после аварии."),
-        new("Настоящий VPN RTT и url-test", "Проверка handshake/запроса через туннель и автоматический выбор узла по реальной задержке."),
-        new("Живая статистика трафика", "Скорость загрузки/отдачи и счётчики сессии из локального API sing-box."),
-        new("QR-коды", "Импорт и экспорт конфигураций через QR."),
-        new("Установщик и обновлятор", "Подписанный MSI/MSIX, проверка подписи обновлений и безопасное обновление клиента."),
-        new("Дополнительные форматы Xray", "Отдельная реализация XHTTP/splithttp и остальных неподдерживаемых схем с валидацией.")
+        new("Сертификат издателя", "Нужен собственный code-signing сертификат PFX/Windows Certificate Store с закрытым ключом; он не создаётся и не хранится в исходниках."),
+        new("Публичный канал обновлений", "Нужно разместить подписанный TornexVPN-Setup-2.0.0.exe и JSON-манифест на собственном HTTPS-домене/GitHub Releases, затем указать URL и thumbprint в настройках."),
+        new("Сборка и системная приёмка Windows", "Требуется компиляция на Windows 10/11, проверка WFP на тестовой машине, TUN/DNS/IPv4/IPv6, sleep/resume, crash recovery и различные VPN-протоколы."),
+        new("Подписание и распространение release", "В текущей среде нет твоего сертификата издателя, поэтому скрипт подписи готов, но готовый EXE/Setup не может быть выдан за подписанный.")
     ];
 
-    private const int ReleaseScopeTaskCount = 8; // Functional work items in the v1.4.0 milestone; QA is tracked separately.
+    private const int ReleaseScopeTaskCount = 8; // source implementation scope; QA and publisher credentials are external gates.
     public int ReleaseProgress => (int)Math.Round(Math.Min(ImplementedItems.Count, ReleaseScopeTaskCount) * 100d / ReleaseScopeTaskCount);
     public string ReleaseProgressText => $"{ReleaseProgress}%";
 
@@ -91,6 +97,7 @@ public partial class MainWindow : Window
             _snapshot.Settings.ProxyDomains ??= [];
             _snapshot.Settings.BlockedDomains ??= [];
             _snapshot.Settings.RouteRules ??= [];
+            _snapshot.Settings.RemoteRuleSets ??= [];
             _snapshot.Settings.QuicMode ??= "proxy";
             if (_snapshot.Nodes.Any(n => n is null) || _snapshot.Subscriptions.Any(s => s is null))
                 throw new InvalidDataException("Локальное хранилище содержит пустые записи профиля или подписки. Данные не перезаписывались.");
@@ -102,19 +109,26 @@ public partial class MainWindow : Window
             DataContext = this;
             _engine.LogReceived += AppendLog;
             _engine.StateChanged += OnEngineStateChanged;
+            _trafficMonitor.LogReceived += AppendLog;
+            _trafficMonitor.StatsChanged += OnTrafficStatsChanged;
             LoadSettingsToUi();
             _selectedNode = _nodes.FirstOrDefault(n => n.Id == _snapshot.SelectedNodeId);
             UpdateConnectionHeadline();
             UpdateServerCount();
             UpdateCoreStatus();
             _initialized = true;
-            AppendLog("Tornex VPN Windows 1.4.0 запущен.");
+            AppendLog("Tornex VPN Windows 2.0.0 запущен.");
             AppendLog("Локальное хранилище защищено DPAPI для текущей учётной записи Windows.");
             _subscriptionUpdateTimer.Tick += SubscriptionUpdateTimer_Tick;
+            _ruleSetUpdateTimer.Tick += RuleSetUpdateTimer_Tick;
             ConfigureSubscriptionUpdateTimer();
+            ConfigureRuleSetUpdateTimer();
             ConfigureTrayIcon();
+            UpdateRemoteRuleSetCount();
             if (_snapshot.Settings.AutoUpdateSubscriptions)
                 Dispatcher.BeginInvoke(new Action(() => _ = CheckAutomaticSubscriptionUpdatesAsync()));
+            if ((_snapshot.Settings.RemoteRuleSets?.Any(x => x.Enabled) ?? false))
+                Dispatcher.BeginInvoke(new Action(() => _ = CheckAutomaticRuleSetUpdatesAsync()));
         }
         catch (Exception ex)
         {
@@ -230,15 +244,39 @@ public partial class MainWindow : Window
             _snapshot.SelectedNodeId = node.Id;
             SaveSnapshot();
             var settings = ReadSettingsFromUi();
+            if (XrayCoreConfigBuilder.RequiresXrayCore(node))
+            {
+                if (!_xrayCoreInstaller.IsInstalled || _xrayCoreInstaller.GetInstalledVersion() is null)
+                {
+                    var install = MessageBox.Show(this, "Профиль использует Xray-транспорт (XHTTP/KCP) или полный Xray JSON. Установить официальное Xray-core сейчас?\n\nАрхив будет получен из официального GitHub Releases с проверкой опубликованного SHA-256.", "Требуется Xray-core", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                    if (install != MessageBoxResult.Yes) return;
+                    ConnectButton.IsEnabled = false;
+                    try
+                    {
+                        await _xrayCoreInstaller.InstallAsync(new Progress<string>(message => { FooterStatus.Text = message; AppendLog(message); }));
+                        if (WfpKillSwitchService.IsEnabled()) WfpKillSwitchService.RefreshXrayApplicationPermit();
+                    }
+                    finally { ConnectButton.IsEnabled = true; }
+                }
+            }
             _activeNode = node;
+            if (settings.KillSwitchEnabled)
+                WfpKillSwitchService.Enable(); // Pre-tunnel lock: physical egress remains blocked while the TUN adapter is being created.
             if (settings.EnableSystemProxy) SystemProxyService.Enable(settings.MixedProxyPort);
             else SystemProxyService.Restore();
             await _engine.StartAsync(node, settings);
+            if (settings.KillSwitchEnabled)
+                WfpKillSwitchService.Enable(settings.TunIPv4); // Permit application flows only when WFP selects the TUN next-hop.
             UpdateConnectionUi(true, node);
             FooterStatus.Text = "Ядро запущено; сквозная проверка трафика не выполнялась.";
         }
         catch (Exception ex)
         {
+            if (_engine.IsRunning)
+            {
+                try { await _engine.StopAsync(); }
+                catch (Exception stopError) { AppendLog("Ошибка остановки после сбоя подключения: " + stopError.Message); }
+            }
             _activeNode = null;
             SafeRestoreSystemProxy();
             UpdateConnectionUi(false, null);
@@ -277,6 +315,42 @@ public partial class MainWindow : Window
             try { ImportText(File.ReadAllText(file), Path.GetFileNameWithoutExtension(file)); }
             catch (Exception ex) { AppendLog($"{Path.GetFileName(file)}: {ex.Message}"); }
         }
+    }
+
+    private void ImportQr_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog { Title = "Импорт QR-кода VPN", Filter = "Изображения QR (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp|Все файлы (*.*)|*.*" };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            var payload = QrCodeService.DecodeImage(dialog.FileName);
+            ImportText(payload, Path.GetFileNameWithoutExtension(dialog.FileName));
+            AppendLog("Конфигурация прочитана из QR-кода.");
+        }
+        catch (Exception ex) { AppendLog("QR-импорт: " + ex.Message); MessageBox.Show(this, ex.Message, "QR-импорт", MessageBoxButton.OK, MessageBoxImage.Warning); }
+    }
+
+    private void ExportQr_Click(object sender, RoutedEventArgs e)
+    {
+        var node = SelectedGridNode();
+        if (node is null) { MessageBox.Show(this, "Выберите профиль для экспорта в QR."); return; }
+        var dialog = new SaveFileDialog { Title = "Экспорт профиля в QR", Filter = "PNG image (*.png)|*.png", DefaultExt = ".png", AddExtension = true, FileName = $"{SafeFileName(node.Name)}.png" };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            var bytes = QrCodeService.CreatePng(node.RawConfig);
+            File.WriteAllBytes(dialog.FileName, bytes);
+            FooterStatus.Text = "QR-код экспортирован.";
+            AppendLog($"Профиль «{node.Name}» экспортирован в QR PNG.");
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "QR-экспорт", MessageBoxButton.OK, MessageBoxImage.Warning); }
+    }
+
+    private static string SafeFileName(string value)
+    {
+        var invalid = Path.GetInvalidFileNameChars().ToHashSet();
+        var safe = new string((value ?? "Tornex-profile").Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();
+        return safe.Length == 0 ? "Tornex-profile" : safe[..Math.Min(safe.Length, 80)];
     }
 
     private void ImportText(string text, string? fallbackName = null)
@@ -655,12 +729,16 @@ public partial class MainWindow : Window
         MinimizeToTrayCheck.IsChecked = s.MinimizeToTray;
         LaunchAtLoginCheck.IsChecked = s.LaunchAtLogin;
         AutoUpdateSubscriptionsCheck.IsChecked = s.AutoUpdateSubscriptions;
-        SelectCombo(SubscriptionUpdateIntervalBox, Math.Clamp(s.SubscriptionUpdateIntervalHours, 6, 48).ToString(CultureInfo.InvariantCulture));
+        KillSwitchCheck.IsChecked = WfpKillSwitchService.IsEnabled();
+        UpdateManifestUrlBox.Text = s.UpdateManifestUrl ?? string.Empty;
+        UpdatePublisherThumbprintBox.Text = s.UpdatePublisherThumbprint ?? string.Empty;
+        SelectCombo(SubscriptionUpdateIntervalBox, (s.SubscriptionUpdateIntervalHours is 6 or 12 or 24 or 48 ? s.SubscriptionUpdateIntervalHours : 24).ToString(CultureInfo.InvariantCulture));
         BypassLanCheck.IsChecked = s.BypassLan;
         DirectDomainsBox.Text = string.Join(Environment.NewLine, s.DirectDomains);
         ProxyDomainsBox.Text = string.Join(Environment.NewLine, s.ProxyDomains);
         BlockedDomainsBox.Text = string.Join(Environment.NewLine, s.BlockedDomains);
         RefreshRouteRulesCount();
+        UpdateRemoteRuleSetCount();
     }
 
     private void RefreshRouteRulesCount()
@@ -688,6 +766,77 @@ public partial class MainWindow : Window
         AppendLog($"Пользовательские правила маршрутизации обновлены: {_snapshot.Settings.RouteRules.Count}.");
     }
 
+    private void UpdateRemoteRuleSetCount()
+    {
+        if (RemoteRuleSetsCountText is null) return;
+        var all = _snapshot.Settings.RemoteRuleSets ?? [];
+        var enabled = all.Count(x => x.Enabled);
+        var loaded = all.Count(x => x.Enabled && File.Exists(x.FilePath));
+        RemoteRuleSetsCountText.Text = $"Удалённые Rule Sets: {enabled} включено · {loaded} загружено";
+    }
+
+    private void ManageRemoteRuleSets_Click(object sender, RoutedEventArgs e)
+    {
+        if (_engine.IsRunning)
+        {
+            MessageBox.Show(this, "Перед изменением Rule Sets отключите VPN. Файлы и правила будут применены при следующем запуске туннеля.", "Remote Rule Sets", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var current = _snapshot.Settings.RemoteRuleSets ?? [];
+        var dialog = new RemoteRuleSetsWindow(current) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        var retained = dialog.Result.ToList();
+        var retainedIds = retained.Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var removed in current.Where(x => !retainedIds.Contains(x.Id)))
+        {
+            try { if (File.Exists(removed.FilePath)) File.Delete(removed.FilePath); } catch (Exception ex) { AppendLog("Не удалось удалить локальный Rule Set: " + ex.Message); }
+        }
+        _snapshot.Settings.RemoteRuleSets = retained;
+        UpdateRemoteRuleSetCount();
+        SaveSnapshot();
+        ConfigureRuleSetUpdateTimer();
+        FooterStatus.Text = $"Rule Sets сохранены: {retained.Count(x => x.Enabled)} включено.";
+        AppendLog($"Remote Rule Sets сохранены: {retained.Count} всего, {retained.Count(x => x.Enabled)} включено.");
+    }
+
+    private void ConfigureRuleSetUpdateTimer()
+    {
+        if ((_snapshot.Settings.RemoteRuleSets?.Any(x => x.Enabled) ?? false))
+        {
+            if (!_ruleSetUpdateTimer.IsEnabled) _ruleSetUpdateTimer.Start();
+        }
+        else _ruleSetUpdateTimer.Stop();
+    }
+
+    private void RuleSetUpdateTimer_Tick(object? sender, EventArgs e) => _ = CheckAutomaticRuleSetUpdatesAsync();
+
+    private async Task CheckAutomaticRuleSetUpdatesAsync()
+    {
+        if (!_initialized || _isClosing || _engine.IsRunning || _isAutoUpdatingRuleSets || !(_snapshot.Settings.RemoteRuleSets?.Any(x => x.Enabled) ?? false)) return;
+        _isAutoUpdatingRuleSets = true;
+        var cts = new CancellationTokenSource();
+        _ruleSetUpdateCts = cts;
+        try
+        {
+            var progress = new Progress<string>(message => { FooterStatus.Text = message; AppendLog(message); });
+            var updated = await _remoteRuleSetService.UpdateDueAsync(_snapshot.Settings.RemoteRuleSets, progress, cts.Token);
+            if (updated > 0)
+            {
+                SaveSnapshot();
+                UpdateRemoteRuleSetCount();
+                FooterStatus.Text = $"Rule Sets обновлены: {updated}. Для применения правил перезапустите VPN.";
+            }
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception ex) { AppendLog("Автообновление Rule Sets: " + ex.Message); FooterStatus.Text = "Ошибка автообновления Rule Sets; подробности в журнале."; }
+        finally
+        {
+            if (ReferenceEquals(_ruleSetUpdateCts, cts)) _ruleSetUpdateCts = null;
+            cts.Dispose();
+            _isAutoUpdatingRuleSets = false;
+        }
+    }
+
     private static void SelectCombo(System.Windows.Controls.ComboBox combo, string value)
     {
         combo.SelectedItem = combo.Items.OfType<System.Windows.Controls.ComboBoxItem>().FirstOrDefault(i =>
@@ -710,6 +859,10 @@ public partial class MainWindow : Window
             ProxyDomains = ParseDomainLines(ProxyDomainsBox.Text),
             BlockedDomains = ParseDomainLines(BlockedDomainsBox.Text),
             RouteRules = _snapshot.Settings.RouteRules ?? [],
+            RemoteRuleSets = _snapshot.Settings.RemoteRuleSets ?? [],
+            KillSwitchEnabled = KillSwitchCheck.IsChecked == true,
+            UpdateManifestUrl = UpdateManifestUrlBox.Text.Trim(),
+            UpdatePublisherThumbprint = UpdatePublisherThumbprintBox.Text.Trim(),
             AutoReconnect = AutoReconnectCheck.IsChecked == true,
             MinimizeToTray = MinimizeToTrayCheck.IsChecked == true,
             LaunchAtLogin = LaunchAtLoginCheck.IsChecked == true,
@@ -735,6 +888,20 @@ public partial class MainWindow : Window
             _ = SingBoxConfigBuilder.NormalizeDomainList(settings.ProxyDomains);
             _ = SingBoxConfigBuilder.NormalizeDomainList(settings.BlockedDomains);
             _ = RoutingPolicyCompiler.Compile(settings.RouteRules, "proxy");
+            var currentlyEnabled = WfpKillSwitchService.IsEnabled();
+            if (settings.KillSwitchEnabled)
+            {
+                if (!currentlyEnabled)
+                {
+                    var confirmation = MessageBox.Show(this,
+                        "ВНИМАНИЕ: будет установлен постоянный fail-closed Kill Switch. До запуска туннеля обычные приложения не смогут выходить в сеть; после создания TUN им будет разрешён только next-hop через виртуальный VPN-интерфейс. Прямой выход через физическую сеть останется заблокирован. Фильтры переживают аварию/перезагрузку.\n\nОтключить можно в настройках Tornex или командой TornexVPN.exe --disable-killswitch. Включить?",
+                        "Включение Windows Kill Switch", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                    if (confirmation != MessageBoxResult.Yes) { KillSwitchCheck.IsChecked = false; settings.KillSwitchEnabled = false; }
+                    else WfpKillSwitchService.Enable(_engine.IsRunning ? settings.TunIPv4 : null);
+                }
+                else if (_engine.IsRunning) WfpKillSwitchService.Enable(settings.TunIPv4);
+            }
+            else if (currentlyEnabled) WfpKillSwitchService.Disable();
             _snapshot.Settings = settings;
             SaveSnapshot();
             try
@@ -751,11 +918,18 @@ public partial class MainWindow : Window
             }
             ConfigureTrayIcon();
             ConfigureSubscriptionUpdateTimer();
+            ConfigureRuleSetUpdateTimer();
             if (settings.AutoUpdateSubscriptions) _ = CheckAutomaticSubscriptionUpdatesAsync();
+            if (settings.RemoteRuleSets.Any(x => x.Enabled)) _ = CheckAutomaticRuleSetUpdatesAsync();
             FooterStatus.Text = "Настройки сохранены.";
             AppendLog("Параметры сети, автозапуска, трея и расписания подписок сохранены. Изменения сетевой конфигурации применяются при следующем запуске туннеля.");
         }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Некорректные правила маршрутизации", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        catch (Exception ex)
+        {
+            KillSwitchCheck.IsChecked = WfpKillSwitchService.IsEnabled();
+            _snapshot.Settings.KillSwitchEnabled = KillSwitchCheck.IsChecked == true;
+            MessageBox.Show(this, ex.Message, "Не удалось сохранить настройки", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private static List<string> ParseDomainLines(string? text) => (text ?? string.Empty)
@@ -869,6 +1043,9 @@ public partial class MainWindow : Window
         _snapshot.Settings.MinimizeToTray = MinimizeToTrayCheck.IsChecked == true;
         _snapshot.Settings.LaunchAtLogin = LaunchAtLoginCheck.IsChecked == true;
         _snapshot.Settings.AutoUpdateSubscriptions = AutoUpdateSubscriptionsCheck.IsChecked == true;
+        _snapshot.Settings.KillSwitchEnabled = KillSwitchCheck.IsChecked == true;
+        _snapshot.Settings.UpdateManifestUrl = UpdateManifestUrlBox.Text.Trim();
+        _snapshot.Settings.UpdatePublisherThumbprint = UpdatePublisherThumbprintBox.Text.Trim();
         if (int.TryParse((SubscriptionUpdateIntervalBox.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag?.ToString(), out var hours) && hours is 6 or 12 or 24 or 48)
             _snapshot.Settings.SubscriptionUpdateIntervalHours = hours;
     }
@@ -1074,6 +1251,8 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _subscriptionUpdateTimer.Stop();
+        _ruleSetUpdateTimer.Stop();
+        _ = _trafficMonitor.DisposeAsync();
         if (_trayIcon is not null)
         {
             _trayIcon.Visible = false;
@@ -1090,7 +1269,8 @@ public partial class MainWindow : Window
         var installed = _coreInstaller.IsInstalled;
         var detected = installed ? _coreInstaller.GetInstalledVersion() : null;
         CoreStatusText.Text = !installed ? "Ядро не установлено" : detected is null ? "Ядро найдено, проверка не пройдена" : detected;
-        CoreVersionText.Text = !installed ? "Не установлено" : detected ?? "Не удалось запустить";
+        var xray = _xrayCoreInstaller.IsInstalled ? _xrayCoreInstaller.GetInstalledVersion() : null;
+        CoreVersionText.Text = (!installed ? "sing-box: нет" : "sing-box: " + (detected ?? "ошибка")) + Environment.NewLine + "Xray: " + (xray ?? "не установлен");
         CoreDot.Fill = detected is not null ? new SolidColorBrush(Color.FromRgb(66, 220, 203)) : new SolidColorBrush(Color.FromRgb(209, 147, 73));
         InstallCoreButton.Content = installed ? "↻  Переустановить ядро" : "↓  Установить ядро";
         UpdateConnectionHeadline();
@@ -1100,7 +1280,8 @@ public partial class MainWindow : Window
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            if (!running) SafeRestoreSystemProxy();
+            if (!running) { SafeRestoreSystemProxy(); _trafficMonitor.Stop(); }
+            else if (_engine.ControllerPort > 0 && !string.IsNullOrWhiteSpace(_engine.ControllerSecret)) _trafficMonitor.Start(_engine.ControllerPort, _engine.ControllerSecret);
             UpdateConnectionUi(running, running ? _activeNode ?? _selectedNode : null);
             UpdateTrayMenu();
             FooterStatus.Text = status;
@@ -1127,8 +1308,12 @@ public partial class MainWindow : Window
                 {
                     FooterStatus.Text = $"Повторное подключение: попытка {attempt} из 3…";
                     AppendLog($"Автоподключение: попытка {attempt} из 3.");
+                    if (XrayCoreConfigBuilder.RequiresXrayCore(node) && WfpKillSwitchService.IsEnabled())
+                        WfpKillSwitchService.RefreshXrayApplicationPermit();
+                    if (settings.KillSwitchEnabled) WfpKillSwitchService.Enable();
                     if (settings.EnableSystemProxy) SystemProxyService.Enable(settings.MixedProxyPort);
                     await _engine.StartAsync(node, settings, cts.Token);
+                    if (settings.KillSwitchEnabled) WfpKillSwitchService.Enable(settings.TunIPv4);
                     if (!cts.IsCancellationRequested && !_isClosing)
                     {
                         UpdateConnectionUi(true, node);
@@ -1154,12 +1339,174 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OnTrafficStatsChanged(TrafficStats stats)
+    {
+        if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(new Action(() => OnTrafficStatsChanged(stats))); return; }
+        DownloadRateText.Text = stats.DownloadRateDisplay;
+        UploadRateText.Text = stats.UploadRateDisplay;
+        TrafficTotalText.Text = stats.TotalDisplay;
+    }
+
+    private async void MeasureBestVpnRtt_Click(object sender, RoutedEventArgs e)
+    {
+        if (_engine.IsRunning || _isMeasuringVpnRtt || _nodes.Count == 0)
+        {
+            MessageBox.Show(this, _nodes.Count == 0 ? "Сначала импортируйте профили." : "Для VPN RTT отключите текущий VPN и дождитесь завершения другой диагностики.", "VPN RTT", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var answer = MessageBox.Show(this,
+            "Tornex по очереди установит каждый профиль как системный VPN, выполнит реальный HTTPS round-trip через Windows TUN, проверит внешний IP и отключит профиль перед следующим. Это временно меняет системный маршрут и может прерывать текущие соединения. Метрика — HTTP round-trip, не ICMP ping. Продолжить?",
+            "Измерение реального VPN RTT", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (answer != MessageBoxResult.Yes) return;
+
+        _isMeasuringVpnRtt = true;
+        MeasureVpnRttButton.IsEnabled = false;
+        var candidates = _nodes.ToArray();
+        var completed = 0;
+        var successful = 0;
+        NodeProfile? fastest = null;
+        try
+        {
+            foreach (var node in candidates)
+            {
+                if (_isClosing) break;
+                FooterStatus.Text = $"VPN RTT: {node.Name} · {completed + 1}/{candidates.Length}…";
+                AppendLog($"VPN RTT: запуск профиля {node.Name}.");
+                var settings = ReadSettingsFromUi();
+                var started = false;
+                try
+                {
+                    if (XrayCoreConfigBuilder.RequiresXrayCore(node) && (!_xrayCoreInstaller.IsInstalled || _xrayCoreInstaller.GetInstalledVersion() is null))
+                    {
+                        await _xrayCoreInstaller.InstallAsync(new Progress<string>(message => { FooterStatus.Text = message; AppendLog(message); }));
+                        if (WfpKillSwitchService.IsEnabled()) WfpKillSwitchService.RefreshXrayApplicationPermit();
+                    }
+                    if (settings.KillSwitchEnabled) WfpKillSwitchService.Enable();
+                    if (settings.EnableSystemProxy) SystemProxyService.Enable(settings.MixedProxyPort); else SystemProxyService.Restore();
+                    _activeNode = node;
+                    await _engine.StartAsync(node, settings);
+                    started = true;
+                    if (settings.KillSwitchEnabled) WfpKillSwitchService.Enable(settings.TunIPv4);
+                    await Task.Delay(900); // Give the virtual route and DNS hijack time to settle.
+                    var tunnelCheck = await _tunnelDiagnostics.CheckAsync();
+                    var rtt = (int)Math.Clamp(tunnelCheck.ElapsedMilliseconds, 1, int.MaxValue);
+                    node.SetVpnRttResult(rtt);
+                    successful++;
+                    if (fastest is null || rtt < fastest.LastVpnRttMs.GetValueOrDefault(int.MaxValue)) fastest = node;
+                    AppendLog($"VPN HTTP round-trip {node.Name}: {rtt} мс; внешний IP через системный TUN: {tunnelCheck.PublicIp}{(string.IsNullOrWhiteSpace(tunnelCheck.CountryCode) ? string.Empty : " · " + tunnelCheck.CountryCode)}.");
+                }
+                catch (Exception ex)
+                {
+                    node.SetVpnRttResult(null);
+                    AppendLog($"VPN RTT {node.Name}: не удалось измерить: {ex.Message}");
+                }
+                finally
+                {
+                    if (started || _engine.IsRunning)
+                    {
+                        try { await _engine.StopAsync(); }
+                        catch (Exception ex) { AppendLog("Не удалось завершить диагностический туннель: " + ex.Message); throw; }
+                    }
+                    _activeNode = null;
+                    SafeRestoreSystemProxy();
+                    UpdateConnectionUi(false, null);
+                }
+                completed++;
+            }
+            SaveSnapshot();
+            if (fastest is null)
+            {
+                FooterStatus.Text = $"VPN RTT не измерен ни для одного профиля ({completed}/{candidates.Length}).";
+                MessageBox.Show(this, "Ни один профиль не прошёл VPN RTT-проверку. Проверьте конфигурации и журнал.", "VPN RTT", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            _selectedNode = fastest;
+            _snapshot.SelectedNodeId = fastest.Id;
+            NodesGrid.SelectedItem = fastest;
+            HomeNodesGrid.SelectedItem = fastest;
+            UpdateConnectionHeadline();
+            FooterStatus.Text = $"Лучший VPN RTT: {fastest.Name} · {fastest.LastVpnRttMs} мс. Успешно {successful}/{completed}.";
+            AppendLog($"Автовыбор завершён: {fastest.Name} ({fastest.LastVpnRttMs} мс), успешных {successful}/{completed}.");
+            if (MessageBox.Show(this, $"Минимальная измеренная задержка: {fastest.Name} — {fastest.LastVpnRttMs} мс. Подключиться к этому узлу?", "Лучший VPN-сервер", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+                Connect_Click(this, new RoutedEventArgs());
+        }
+        catch (Exception ex)
+        {
+            AppendLog("Измерение VPN RTT прервано: " + ex.Message);
+            MessageBox.Show(this, ex.Message, "VPN RTT", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _isMeasuringVpnRtt = false;
+            MeasureVpnRttButton.IsEnabled = !_engine.IsRunning && _nodes.Count > 0;
+            SafeRestoreSystemProxy();
+        }
+    }
+
+    private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
+    {
+        var manifestUrl = UpdateManifestUrlBox.Text.Trim();
+        var thumbprint = UpdatePublisherThumbprintBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(manifestUrl) || string.IsNullOrWhiteSpace(thumbprint))
+        {
+            MessageBox.Show(this, "Сначала укажите HTTPS URL JSON-манифеста и закреплённый thumbprint сертификата издателя.", "Канал обновлений", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var button = sender as System.Windows.Controls.Button;
+        if (button is not null) button.IsEnabled = false;
+        try
+        {
+            var progress = new Progress<string>(message => { FooterStatus.Text = message; AppendLog(message); });
+            var manifest = await _updateService.GetManifestAsync(manifestUrl);
+            var current = typeof(MainWindow).Assembly.GetName().Version ?? new Version(2, 0, 0);
+            var offered = Version.Parse(manifest.Version);
+            if (offered <= current)
+            {
+                MessageBox.Show(this, $"Установлена версия {current}; доступная версия {offered}. Обновление не требуется.", "Tornex VPN", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (MessageBox.Show(this, $"Доступна Tornex VPN {manifest.Version}.\n\n{manifest.ReleaseNotes}\n\nЗагрузить и проверить установщик?", "Обновление Tornex VPN", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+            var update = await _updateService.DownloadAndVerifyAsync(manifest, thumbprint, progress);
+            if (MessageBox.Show(this, "SHA-256 и подпись издателя проверены. Tornex закроется, затем запустится установщик обновления. Продолжить?", "Обновление проверено", MessageBoxButton.YesNo, MessageBoxImage.Information) != MessageBoxResult.Yes) return;
+            await _engine.StopAsync();
+            _trafficMonitor.Stop();
+            SafeRestoreSystemProxy();
+            SaveSnapshot();
+            UpdateService.LaunchInstallerAndExit(update);
+            _allowClose = true;
+            _engine.Dispose();
+            Close();
+        }
+        catch (Exception ex)
+        {
+            AppendLog("Проверка/установка обновления: " + ex.Message);
+            MessageBox.Show(this, ex.Message, "Не удалось обновить Tornex VPN", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally { if (button is not null) button.IsEnabled = true; }
+    }
+
+    private void DisableKillSwitch_Click(object sender, RoutedEventArgs e)
+    {
+        if (MessageBox.Show(this, "Удалить постоянные фильтры Tornex Kill Switch и восстановить обычный исходящий сетевой доступ Windows?", "Отключение Kill Switch", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        try
+        {
+            WfpKillSwitchService.Disable();
+            KillSwitchCheck.IsChecked = false;
+            _snapshot.Settings.KillSwitchEnabled = false;
+            SaveSnapshot();
+            FooterStatus.Text = "Windows Kill Switch отключён.";
+            AppendLog("Постоянные WFP-фильтры Tornex удалены.");
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Не удалось отключить Kill Switch", MessageBoxButton.OK, MessageBoxImage.Error); }
+    }
+
     private void UpdateConnectionUi(bool connected, NodeProfile? node)
     {
         ConnectButton.Content = connected ? "Отключиться" : "Подключиться";
         TrafficCheckButton.IsEnabled = connected;
         ProbeAllButton.IsEnabled = !connected && _nodes.Count > 0 && !_isProbingEndpoints;
         SelectFastestButton.IsEnabled = !connected && _nodes.Any(n => n.LastTcpLatencyMs.HasValue);
+        MeasureVpnRttButton.IsEnabled = !connected && _nodes.Count > 0 && !_isMeasuringVpnRtt;
         ConnectionHeadline.Text = connected ? "Туннель запущен." : "Ваше подключение.\nВаши правила.";
         ConnectionDescription.Text = connected ? $"Активный профиль: {node?.Name ?? "выбранный сервер"}. Проверьте прохождение трафика отдельным тестом." : "Выберите сервер и запустите туннель.";
         SidebarStatusText.Text = connected ? "Ядро запущено" : "Не подключено";
@@ -1267,8 +1614,11 @@ public partial class MainWindow : Window
         {
             _reconnectCts?.Cancel();
             _subscriptionUpdateCts?.Cancel();
+            _ruleSetUpdateCts?.Cancel();
             _subscriptionUpdateTimer.Stop();
+            _ruleSetUpdateTimer.Stop();
             await _engine.StopAsync();
+            _trafficMonitor.Stop();
             SafeRestoreSystemProxy();
             SaveSnapshot();
             _allowClose = true;

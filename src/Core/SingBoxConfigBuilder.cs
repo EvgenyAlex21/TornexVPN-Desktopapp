@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using TornexVPN.Desktop.Data;
@@ -7,11 +7,23 @@ namespace TornexVPN.Desktop.Core;
 
 public static class SingBoxConfigBuilder
 {
-    public static string Build(NodeProfile profile, AppSettings settings)
+    public static string Build(NodeProfile profile, AppSettings settings, int? controllerPort = null, string? controllerSecret = null)
     {
-        if (profile.Protocol.Equals("JSON", StringComparison.OrdinalIgnoreCase)) return BuildCustom(profile, settings);
-        if (profile.Protocol.Equals("WireGuard", StringComparison.OrdinalIgnoreCase)) return BuildWireGuard(profile, settings);
+        string baseJson;
+        if (profile.Protocol.Equals("JSON", StringComparison.OrdinalIgnoreCase)) baseJson = BuildCustom(profile, settings);
+        else if (profile.Protocol.Equals("WireGuard", StringComparison.OrdinalIgnoreCase)) baseJson = BuildWireGuard(profile, settings);
+        else baseJson = BuildStandard(profile, settings);
 
+        var root = JsonNode.Parse(baseJson)?.AsObject() ?? throw new FormatException("Не удалось сформировать sing-box JSON.");
+        var finalOutbound = root["route"]?["final"]?.ToString() ?? "proxy";
+        AttachRemoteRuleSets(root, settings.RemoteRuleSets ?? [], finalOutbound);
+        if (controllerPort is >= 1 and <= 65535 && !string.IsNullOrWhiteSpace(controllerSecret))
+            AttachClashApi(root, controllerPort.Value, controllerSecret);
+        return root.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string BuildStandard(NodeProfile profile, AppSettings settings)
+    {
         var outbound = BuildOutbound(profile);
         var dnsAddress = settings.DnsProvider switch
         {
@@ -38,6 +50,72 @@ public static class SingBoxConfigBuilder
             ["route"] = new JsonObject { ["auto_detect_interface"] = true, ["rules"] = BuildRoutingRules(settings, "proxy"), ["final"] = "proxy" }
         };
         return root.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static void AttachClashApi(JsonObject root, int port, string secret)
+    {
+        var experimental = root["experimental"] as JsonObject ?? new JsonObject();
+        var clash = experimental["clash_api"] as JsonObject ?? new JsonObject();
+        clash["external_controller"] = $"127.0.0.1:{port}";
+        clash["secret"] = secret;
+        clash["default_mode"] = "rule";
+        experimental["clash_api"] = clash;
+        var cache = experimental["cache_file"] as JsonObject ?? new JsonObject();
+        cache["enabled"] = true;
+        cache["path"] = AppPaths.CacheFile;
+        experimental["cache_file"] = cache;
+        root["experimental"] = experimental;
+    }
+
+    private static void AttachRemoteRuleSets(JsonObject root, IReadOnlyList<RemoteRuleSetProfile> profiles, string finalOutbound)
+    {
+        var enabled = profiles.Where(x => x is not null && x.Enabled).ToList();
+        if (enabled.Count == 0) return;
+
+        var missing = enabled.FirstOrDefault(x => !File.Exists(x.FilePath));
+        if (missing is not null)
+            throw new FileNotFoundException($"Удалённый rule-set «{missing.Name}» включён, но ещё не загружен. Откройте «Удалённые Rule Sets» и обновите его.", missing.FilePath);
+
+        var tags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in enabled)
+        {
+            if (string.IsNullOrWhiteSpace(item.Tag) || item.Tag.Length > 64 || item.Tag.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')))
+                throw new FormatException($"Некорректный tag rule-set: {item.Tag}");
+            if (!tags.Add(item.Tag)) throw new FormatException($"Tag rule-set «{item.Tag}» должен быть уникальным.");
+            if (item.Outbound is not ("proxy" or "direct" or "block"))
+                throw new FormatException($"Неизвестное действие rule-set «{item.Outbound}».");
+            if (item.Format is not ("binary" or "source"))
+                throw new FormatException($"Неизвестный формат rule-set «{item.Format}».");
+        }
+
+        var route = root["route"] as JsonObject ?? new JsonObject();
+        var ruleSets = route["rule_set"] as JsonArray ?? new JsonArray();
+        foreach (var item in enabled)
+        {
+            ruleSets.Add(new JsonObject
+            {
+                ["type"] = "local",
+                ["tag"] = item.Tag,
+                ["format"] = item.Format,
+                ["path"] = item.FilePath
+            });
+        }
+        route["rule_set"] = ruleSets;
+
+        var rules = route["rules"] as JsonArray ?? new JsonArray();
+        var insertAt = rules.Count > 0 && rules[0] is JsonObject first && first["action"]?.ToString() == "sniff" ? 1 : 0;
+        foreach (var item in enabled)
+        {
+            var rule = new JsonObject
+            {
+                ["rule_set"] = new JsonArray(item.Tag)
+            };
+            if (item.Outbound == "block") rule["action"] = "reject";
+            else { rule["action"] = "route"; rule["outbound"] = item.Outbound == "proxy" ? finalOutbound : item.Outbound; }
+            rules.Insert(insertAt++, rule);
+        }
+        route["rules"] = rules;
+        root["route"] = route;
     }
 
     public static IReadOnlyList<string> NormalizeDomainList(IEnumerable<string>? values)

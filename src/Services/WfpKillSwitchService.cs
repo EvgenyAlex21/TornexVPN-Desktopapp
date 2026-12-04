@@ -4,8 +4,6 @@ using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Security;
 
-using TornexVPN.Desktop.Data;
-
 namespace TornexVPN.Desktop.Services;
 
 /// <summary>
@@ -22,7 +20,7 @@ public static class WfpKillSwitchService
     private const uint FilterClearActionRight = 0x00000008;
     private const uint FwpUint32 = 3;
     private const uint FwpUint64 = 4;
-    private const uint FwpTypeByteBlob = 12;
+    private const uint FwpByteBlob = 12;
     private const uint MatchEqual = 0;
     private const uint MatchFlagsAnySet = 7;
     private const uint ActionBlock = 0x00000001;
@@ -265,7 +263,7 @@ public static class WfpKillSwitchService
             {
                 FieldKey = ConditionAppId,
                 MatchType = MatchEqual,
-                ConditionValue = new FwpConditionValue0 { Type = FwpTypeByteBlob, Pointer = blob }
+                ConditionValue = new FwpConditionValue0 { Type = FwpByteBlob, Pointer = blob }
             };
             AddFilter(engine, layerKey, filterKey, name, ActionPermit, 200, [condition]);
         }

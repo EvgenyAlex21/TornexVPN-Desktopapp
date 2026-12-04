@@ -1,5 +1,5 @@
 ﻿#define MyAppName "Tornex VPN"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "Tornex"
 #define MyAppExeName "TornexVPN.exe"
 
@@ -55,7 +55,7 @@ begin
   Result := True;
   if IsWin64 = False then
   begin
-    MsgBox('Tornex VPN 2.1.0 требует 64-разрядную Windows.', mbCriticalError, MB_OK);
+    MsgBox('Tornex VPN 2.0.0 требует 64-разрядную Windows.', mbCriticalError, MB_OK);
     Result := False;
   end;
 end;

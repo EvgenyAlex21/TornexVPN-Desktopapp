@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using System.Text.Json.Nodes;
 using TornexVPN.Desktop.Data;
 
@@ -104,6 +104,17 @@ public static class ProfileParser
             xrayItems.OfType<JsonObject>().Any(item => item.ContainsKey("protocol") && !item.ContainsKey("type"));
         if (containsXrayOutbound)
         {
+            if (XrayCoreConfigBuilder.RequiresXrayJsonConfig(obj))
+            {
+                var nativeOutbound = obj["outbounds"]!.AsArray().OfType<JsonObject>()
+                    .FirstOrDefault(item => item["protocol"] is not null && item["protocol"]?.ToString() is not ("freedom" or "blackhole" or "dns" or "loopback"));
+                var settings = nativeOutbound?["settings"] as JsonObject;
+                var vnext = settings?["vnext"]?[0] as JsonObject;
+                var server = vnext?["address"]?.ToString() ?? settings?["servers"]?[0]?["address"]?.ToString() ?? string.Empty;
+                var portText = vnext?["port"]?.ToString() ?? settings?["servers"]?[0]?["port"]?.ToString();
+                var name = S(obj, "remarks"); if (name.Length == 0) name = S(obj, "name"); if (name.Length == 0) name = "Xray JSON";
+                return new NodeProfile { Name = name, Protocol = "Xray JSON", Host = server, Port = int.TryParse(portText, out var port) ? port : 0, RawConfig = obj.ToJsonString() };
+            }
             var converted = XrayJsonConfigConverter.Convert(obj);
             var convertedOutbound = converted["outbounds"]?.AsArray().OfType<JsonObject>()
                 .FirstOrDefault(item => S(item, "type") is not ("direct" or "block"));

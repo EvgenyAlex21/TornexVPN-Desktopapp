@@ -81,6 +81,15 @@
                   <Button Content="Выбрать сервер" Margin="10,0,0,0" Click="NavServers_Click" />
                 </StackPanel>
                 <Button x:Name="TrafficCheckButton" Content="Проверить интернет и внешний IP" HorizontalAlignment="Left" Margin="0,9,0,0" Padding="11,7" FontSize="11" IsEnabled="False" Click="TrafficCheck_Click" ToolTip="Проверяет HTTPS-доступ и показывает внешний IP через сетевой стек Windows без системного прокси; это не полный тест утечек." />
+                <Border Background="#10233B" BorderBrush="#263650" BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,10,0,0" HorizontalAlignment="Left">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="↓" Foreground="{StaticResource AccentBrush}" FontSize="16" FontWeight="Bold" />
+                    <TextBlock x:Name="DownloadRateText" Text="0 Б/с" Margin="5,0,18,0" VerticalAlignment="Center" FontWeight="SemiBold" />
+                    <TextBlock Text="↑" Foreground="{StaticResource Accent2Brush}" FontSize="16" FontWeight="Bold" />
+                    <TextBlock x:Name="UploadRateText" Text="0 Б/с" Margin="5,0,18,0" VerticalAlignment="Center" FontWeight="SemiBold" />
+                    <TextBlock x:Name="TrafficTotalText" Text="↑ 0 Б   ↓ 0 Б" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" FontSize="10" />
+                  </StackPanel>
+                </Border>
               </StackPanel>
             </StackPanel>
             <Grid Grid.Column="1">
@@ -131,6 +140,8 @@
             <Button Content="Вставить ссылку" Margin="0,0,8,0" Click="ImportClipboard_Click" />
             <Button Content="Импорт файла" Margin="0,0,8,0" Click="ImportFile_Click" />
             <Button Content="Добавить вручную" Style="{StaticResource PrimaryButton}" Click="ImportText_Click" />
+            <Button Content="QR импорт" Margin="8,0,0,0" Click="ImportQr_Click" />
+            <Button Content="QR экспорт" Margin="8,0,0,0" Click="ExportQr_Click" />
             <Button x:Name="ProbeAllButton" Content="Проверить все" Margin="8,0,0,0" Click="ProbeAllNodes_Click" ToolTip="Проверяет DNS для всех профилей и TCP endpoint для TCP-протоколов. UDP endpoint по TCP не проверяется." />
           </StackPanel>
         </Grid>
@@ -143,6 +154,7 @@
                 <DataGridTextColumn Header="СЕРВЕР" Binding="{Binding Host}" Width="2*" />
                 <DataGridTextColumn Header="ПОРТ" Binding="{Binding Port}" Width="70" />
                 <DataGridTextColumn Header="ENDPOINT / DNS" Binding="{Binding TcpLatencyDisplay}" Width="160"><DataGridTextColumn.ElementStyle><Style TargetType="TextBlock"><Setter Property="ToolTip" Value="{Binding LastProbeDetails}"/><Setter Property="TextTrimming" Value="CharacterEllipsis"/></Style></DataGridTextColumn.ElementStyle></DataGridTextColumn>
+                <DataGridTextColumn Header="VPN RTT" Binding="{Binding VpnRttDisplay}" Width="90" />
                 <DataGridTextColumn Header="ИЗБРАННОЕ" Binding="{Binding FavoriteDisplay}" Width="100" />
                 <DataGridTextColumn Header="ИСТОЧНИК" Binding="{Binding SubscriptionId, TargetNullValue=Локально}" Width="*" />
               </DataGrid.Columns>
@@ -166,6 +178,7 @@
             <Button Content="Проверить endpoint" Margin="0,0,5,0" Padding="9,7" FontSize="11" Click="ProbeSelectedNode_Click" />
             <Button x:Name="SelectFastestButton" Content="Быстрый сервер" Margin="0,0,5,0" Padding="9,7" FontSize="11" Click="SelectFastestNode_Click" ToolTip="Выбирает профиль с минимальным успешным TCP connect-time среди проверенных TCP-профилей." />
             <Button Content="Удалить" Margin="0,0,5,0" Padding="9,7" FontSize="11" Click="RemoveNode_Click" />
+            <Button x:Name="MeasureVpnRttButton" Content="VPN RTT / лучший узел" Margin="0,0,5,0" Padding="9,7" FontSize="11" Click="MeasureBestVpnRtt_Click" ToolTip="Последовательно запускает каждый профиль, измеряет реальный HTTPS round-trip через Windows TUN и проверяет внешний IP; предлагает лучший результат." />
             <Button Content="Подключиться" Style="{StaticResource PrimaryButton}" Padding="10,7" FontSize="11" Click="Connect_Click" />
           </StackPanel>
         </Grid>
@@ -255,9 +268,13 @@
               <StackPanel>
                 <TextBlock Text="РАСШИРЕННЫЕ ПРАВИЛА" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
                 <TextBlock x:Name="RouteRulesCountText" Text="Пользовательские правила не добавлены." Margin="0,7,0,0" Foreground="{StaticResource TextBrush}" FontSize="12" />
-                <TextBlock Text="IP/CIDR, порты и TCP/UDP; отдельные действия для каждого правила." Margin="0,4,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" />
+                <TextBlock Text="IP/CIDR, порты, TCP/UDP, приложения Windows и удалённые Rule Sets." Margin="0,4,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" />
+                <TextBlock x:Name="RemoteRuleSetsCountText" Text="Удалённые Rule Sets: 0" Margin="0,6,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" />
               </StackPanel>
-              <Button Grid.Column="1" Content="Управлять правилами" VerticalAlignment="Center" Style="{StaticResource PrimaryButton}" Click="ManageRouteRules_Click" />
+              <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                <Button Content="Управлять правилами" VerticalAlignment="Center" Style="{StaticResource PrimaryButton}" Click="ManageRouteRules_Click" />
+                <Button Content="Удалённые Rule Sets" Margin="0,7,0,0" Click="ManageRemoteRuleSets_Click" />
+              </StackPanel>
             </Grid>
           </Border>
           <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20">
@@ -309,6 +326,9 @@
           <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20">
             <StackPanel>
               <TextBlock Text="ПОВЕДЕНИЕ WINDOWS" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
+              <CheckBox x:Name="KillSwitchCheck" Content="Windows Kill Switch (WFP): блокировать физический обход VPN; разрешать трафик через TUN и служебные процессы Tornex" Margin="0,14,0,0" Foreground="{StaticResource TextBrush}" Checked="SettingChanged" Unchecked="SettingChanged" />
+              <TextBlock Text="Внимание: до появления TUN обычный исходящий трафик заблокирован. После запуска разрешается маршрут через виртуальный VPN-интерфейс. Tornex, sing-box и Xray имеют служебные исключения для установления соединения; настроенные правила «напрямую» тоже могут выводить трафик вне VPN. Фильтры постоянные и переживают сбой/перезагрузку. Для восстановления сети запустите TornexVPN.exe --disable-killswitch от администратора." Margin="24,5,0,0" Foreground="#D5A85B" FontSize="10" TextWrapping="Wrap" />
+              <Button Content="Аварийно отключить Kill Switch и восстановить сеть" HorizontalAlignment="Left" Margin="24,8,0,0" Padding="10,6" Click="DisableKillSwitch_Click" />
               <CheckBox x:Name="AutoReconnectCheck" Content="Автоматически повторять подключение при аварийном завершении ядра (до 3 попыток)" Margin="0,14,0,0" Foreground="{StaticResource TextBrush}" Checked="SettingChanged" Unchecked="SettingChanged" />
               <CheckBox x:Name="MinimizeToTrayCheck" Content="Сворачивать в системный трей; VPN продолжает работать при скрытом окне" Margin="0,10,0,0" Foreground="{StaticResource TextBrush}" Checked="SettingChanged" Unchecked="SettingChanged" />
               <CheckBox x:Name="LaunchAtLoginCheck" Content="Запускать Tornex вместе с Windows (через Планировщик заданий с повышенными правами)" Margin="0,10,0,0" Foreground="{StaticResource TextBrush}" Checked="SettingChanged" Unchecked="SettingChanged" />
@@ -337,6 +357,18 @@
               </StackPanel>
             </StackPanel>
           </Border>
+          <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20" Margin="0,14,0,0">
+            <StackPanel>
+              <TextBlock Text="КАНАЛ ОБНОВЛЕНИЙ TORNEX" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
+              <TextBlock Text="HTTPS JSON-манифест вашего GitHub Releases/сервера обновлений. Установщик принимается только при совпадении SHA-256 и валидной Authenticode-подписи с указанным сертификатом." Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,7,0,9" />
+              <TextBox x:Name="UpdateManifestUrlBox" ToolTip="HTTPS URL JSON-манифеста обновления" />
+              <Grid Margin="0,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <TextBlock Text="Thumbprint издателя" Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" />
+                <TextBox x:Name="UpdatePublisherThumbprintBox" Grid.Column="1" />
+              </Grid>
+              <Button Content="Проверить обновления" HorizontalAlignment="Left" Margin="0,10,0,0" Click="CheckUpdates_Click" />
+            </StackPanel>
+          </Border>
           <Button Content="Сохранить настройки" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left" Margin="0,14,0,0" Click="SaveSettings_Click" />
         </StackPanel>
       </ScrollViewer>
@@ -350,11 +382,11 @@
               <TextBlock Text="ГОТОВНОСТЬ РЕАЛИЗАЦИИ ФУНКЦИЙ" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
               <Grid Margin="0,12,0,7">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <TextBlock Text="Этап 1.4.0 · Windows desktop" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <TextBlock Text="Этап 2.0.0 · Полный функциональный объём" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" />
                 <TextBlock Grid.Column="1" Text="{Binding ReleaseProgressText}" FontSize="25" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" HorizontalAlignment="Right" />
               </Grid>
               <ProgressBar x:Name="ImplementationProgressBar" Height="13" Minimum="0" Maximum="100" Value="{Binding ReleaseProgress}" Foreground="{StaticResource AccentBrush}" Background="#263650" BorderThickness="0" />
-              <TextBlock Text="Процент считает только функции, включённые в объём текущего этапа. Ручные тесты, сетевые испытания и приёмка намеренно не входят в знаменатель." Margin="0,10,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" />
+              <TextBlock Text="100% означает, что весь согласованный функциональный объём внесён в исходники и release-инструменты. Проверка на Windows, реальный сертификат издателя и публикация update manifest — внешние этапы; они не скрываются и не входят в процент реализации." Margin="0,10,0,0" Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap" />
             </StackPanel>
           </Border>
           <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20" Margin="0,0,0,14">
@@ -378,7 +410,7 @@
           </Border>
           <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush2}" BorderThickness="1" CornerRadius="14" Padding="20" Margin="0,0,0,14">
             <StackPanel>
-              <TextBlock Text="ОСТАЛОСЬ В ОБЩЕМ ПЛАНЕ ПРОЕКТА" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
+              <TextBlock Text="ОСТАЛОСЬ СНАРУЖИ КОДА / ПРИЁМКА И РЕЛИЗ" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
               <ItemsControl ItemsSource="{Binding RemainingItems}" Margin="0,10,0,0">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
@@ -419,7 +451,7 @@
       <Border Grid.Row="2" Background="#0E192B" CornerRadius="9" Padding="10,7" Margin="0,13,0,0">
         <Grid>
           <TextBlock x:Name="FooterStatus" Text="Готово" FontSize="10" Foreground="{StaticResource MutedBrush}" />
-          <TextBlock Text="TUN: sing-box · Windows · v1.4.0" FontSize="10" Foreground="#64758F" HorizontalAlignment="Right" />
+          <TextBlock Text="TUN: sing-box · Windows · v2.0.0" FontSize="10" Foreground="#64758F" HorizontalAlignment="Right" />
         </Grid>
       </Border>
     </Grid>
