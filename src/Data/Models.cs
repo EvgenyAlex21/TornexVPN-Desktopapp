@@ -77,6 +77,18 @@ public sealed class SubscriptionProfile
     public DateTimeOffset? ExpiresAt { get; set; }
 }
 
+public sealed class TrafficRouteRule
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "Новое правило";
+    public List<string> Domains { get; set; } = [];
+    public List<string> IpCidrs { get; set; } = [];
+    public List<string> ProcessPaths { get; set; } = [];
+    public string Ports { get; set; } = string.Empty;
+    public string Network { get; set; } = "all";
+    public string Outbound { get; set; } = "proxy";
+}
+
 public sealed class AppSettings
 {
     public string DnsProvider { get; set; } = "Cloudflare";
@@ -86,6 +98,7 @@ public sealed class AppSettings
     public List<string> DirectDomains { get; set; } = [];
     public List<string> ProxyDomains { get; set; } = [];
     public List<string> BlockedDomains { get; set; } = [];
+    public List<TrafficRouteRule> RouteRules { get; set; } = [];
     public int Mtu { get; set; } = 1400;
     public string TunIPv4 { get; set; } = "172.19.0.1/30";
     public string TunIPv6 { get; set; } = "fdfe:dcba:9876::1/126";

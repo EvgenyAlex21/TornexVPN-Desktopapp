@@ -28,7 +28,7 @@ public sealed class TunnelDiagnosticsService
     {
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         using var request = new HttpRequestMessage(HttpMethod.Get, TraceUrl);
-        request.Headers.UserAgent.ParseAdd("TornexVPN-Windows/1.1");
+        request.Headers.UserAgent.ParseAdd("TornexVPN-Windows/1.3");
         using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if ((int)response.StatusCode is >= 300 and < 400)
             throw new HttpRequestException("Диагностический сервер вернул перенаправление; запрос отменён.");

@@ -203,19 +203,14 @@ public static class XrayJsonConfigConverter
     {
         if (stream is null) return;
         RejectUnsupportedKeys(stream,
-            ["method", "network", "security", "tcpSettings", "wsSettings", "grpcSettings", "httpSettings", "h2Settings", "tlsSettings", "realitySettings"],
+            ["network", "security", "tcpSettings", "wsSettings", "grpcSettings", "httpSettings", "h2Settings", "tlsSettings", "realitySettings"],
             "Xray streamSettings");
         foreach (var key in new[] { "tcpSettings", "wsSettings", "grpcSettings", "httpSettings", "h2Settings", "tlsSettings", "realitySettings" })
             if (stream[key] is not null && stream[key] is not JsonObject)
                 throw new FormatException($"Xray streamSettings.{key} должен быть объектом.");
 
-        var method = S(stream, "method").Trim().ToLowerInvariant();
-        var legacyNetwork = S(stream, "network").Trim().ToLowerInvariant();
-        if (method.Length > 0 && legacyNetwork.Length > 0 && !NormalizeTransportName(method).Equals(NormalizeTransportName(legacyNetwork), StringComparison.OrdinalIgnoreCase))
-            throw new FormatException("Xray streamSettings содержит конфликтующие поля method и network.");
-        var network = method.Length > 0 ? method : legacyNetwork;
+        var network = S(stream, "network").Trim().ToLowerInvariant();
         if (network.Length == 0) network = "tcp";
-        network = NormalizeTransportName(network);
         switch (network)
         {
             case "tcp": case "raw":
@@ -350,15 +345,6 @@ public static class XrayJsonConfigConverter
             default: throw new FormatException($"Xray stream security '{security}' не поддерживается.");
         }
     }
-
-    private static string NormalizeTransportName(string value) => value.Trim().ToLowerInvariant() switch
-    {
-        "raw" => "raw",
-        "websocket" => "ws",
-        "mkcp" => "mkcp",
-        "splithttp" => "xhttp",
-        _ => value.Trim().ToLowerInvariant()
-    };
 
     private static JsonArray ConvertRoutingRules(JsonObject? routing, HashSet<string> knownTags)
     {
