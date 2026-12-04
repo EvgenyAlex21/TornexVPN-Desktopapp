@@ -1,4 +1,4 @@
-# Tornex VPN Windows 2.0.4 — диагностика запуска
+# Tornex VPN Windows 2.0.3 — диагностика запуска
 
 Если `TornexVPN.exe` запросил UAC и затем не показал окно, не удаляйте `%LocalAppData%\TornexVPN` и не удаляйте `vault.dat`.
 

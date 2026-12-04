@@ -25,3 +25,4 @@ if (-not (Test-Path $exe)) {
 
 Write-Host "Готово: $exe" -ForegroundColor Green
 Write-Host 'Первый запуск запросит права администратора и предложит установить sing-box.'
+Write-Host 'Если окно не появилось, запустите .\DIAGNOSE_STARTUP.ps1 для сбора startup.log и событий Windows.' -ForegroundColor Cyan

@@ -73,7 +73,7 @@ public partial class MainWindow : Window
     public IReadOnlyList<ChecklistItem> RemainingItems { get; } =
     [
         new("Сертификат издателя", "Нужен собственный code-signing сертификат PFX/Windows Certificate Store с закрытым ключом; он не создаётся и не хранится в исходниках."),
-        new("Публичный канал обновлений", "Нужно разместить подписанный TornexVPN-Setup-2.0.2.exe и JSON-манифест на собственном HTTPS-домене/GitHub Releases, затем указать URL и thumbprint в настройках."),
+        new("Публичный канал обновлений", "Нужно разместить подписанный TornexVPN-Setup-2.0.3.exe и JSON-манифест на собственном HTTPS-домене/GitHub Releases, затем указать URL и thumbprint в настройках."),
         new("Сборка и системная приёмка Windows", "Требуется компиляция на Windows 10/11, проверка WFP на тестовой машине, TUN/DNS/IPv4/IPv6, sleep/resume, crash recovery и различные VPN-протоколы."),
         new("Подписание и распространение release", "В текущей среде нет твоего сертификата издателя, поэтому скрипт подписи готов, но готовый EXE/Setup не может быть выдан за подписанный.")
     ];
@@ -84,11 +84,16 @@ public partial class MainWindow : Window
 
     public MainWindow()
     {
+        StartupDiagnostics.Write("MainWindow constructor: InitializeComponent starting.");
         InitializeComponent();
+        StartupDiagnostics.Write("MainWindow constructor: InitializeComponent completed.");
         try
         {
+            StartupDiagnostics.Write("MainWindow initialization: preparing application directories.");
             AppPaths.EnsureDirectories();
+            StartupDiagnostics.Write("MainWindow initialization: restoring a stale system proxy backup if present.");
             SystemProxyService.RestoreIfStale();
+            StartupDiagnostics.Write("MainWindow initialization: loading encrypted profile vault.");
             _snapshot = _store.Load();
             _snapshot.Nodes ??= [];
             _snapshot.Subscriptions ??= [];
@@ -111,18 +116,20 @@ public partial class MainWindow : Window
             _engine.StateChanged += OnEngineStateChanged;
             _trafficMonitor.LogReceived += AppendLog;
             _trafficMonitor.StatsChanged += OnTrafficStatsChanged;
+            StartupDiagnostics.Write("MainWindow initialization: binding data and loading settings into UI.");
             LoadSettingsToUi();
             _selectedNode = _nodes.FirstOrDefault(n => n.Id == _snapshot.SelectedNodeId);
             UpdateConnectionHeadline();
             UpdateServerCount();
             UpdateCoreStatus();
             _initialized = true;
-            AppendLog("Tornex VPN Windows 2.0.2 запущен.");
+            AppendLog("Tornex VPN Windows 2.0.3 запущен.");
             AppendLog("Локальное хранилище защищено DPAPI для текущей учётной записи Windows.");
             _subscriptionUpdateTimer.Tick += SubscriptionUpdateTimer_Tick;
             _ruleSetUpdateTimer.Tick += RuleSetUpdateTimer_Tick;
             ConfigureSubscriptionUpdateTimer();
             ConfigureRuleSetUpdateTimer();
+            StartupDiagnostics.Write("MainWindow initialization: configuring timers and tray icon.");
             ConfigureTrayIcon();
             UpdateRemoteRuleSetCount();
             if (_snapshot.Settings.AutoUpdateSubscriptions)
@@ -132,9 +139,10 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, ex.Message, "Tornex VPN — ошибка хранилища", MessageBoxButton.OK, MessageBoxImage.Error);
-            _allowClose = true;
-            Close();
+            StartupDiagnostics.WriteException("MainWindow initialization", ex);
+            // Do not Close() an unshown Window from its constructor. Let App.OnStartup
+            // display the fatal error and log path instead of trying to Show a closed window.
+            throw;
         }
     }
 
@@ -1003,6 +1011,7 @@ public partial class MainWindow : Window
             foreach (var node in _snapshot.Nodes) _nodes.Add(node);
             _subscriptions.Clear();
             foreach (var subscription in _snapshot.Subscriptions) _subscriptions.Add(subscription);
+            StartupDiagnostics.Write("MainWindow initialization: binding data and loading settings into UI.");
             LoadSettingsToUi();
             _selectedNode = _nodes.FirstOrDefault(n => n.Id == _snapshot.SelectedNodeId);
             NodesGrid.SelectedItem = _selectedNode;
