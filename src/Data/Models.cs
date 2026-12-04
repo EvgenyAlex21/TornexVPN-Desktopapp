@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization;
@@ -11,7 +11,10 @@ public sealed class NodeProfile : INotifyPropertyChanged
     private string _name = "Новый сервер";
     private string? _subscriptionId;
     private int? _lastTcpLatencyMs;
+    private int? _lastDnsLatencyMs;
     private string? _lastTcpProbeError;
+    private string _endpointProbeDisplay = "—";
+    private string _lastProbeDetails = "Проверка ещё не выполнялась.";
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Name { get => _name; set { if (_name == value) return; _name = value; OnPropertyChanged(); OnPropertyChanged(nameof(Initials)); } }
     public string Protocol { get; set; } = "VLESS";
@@ -22,12 +25,39 @@ public sealed class NodeProfile : INotifyPropertyChanged
     public bool Favorite { get => _favorite; set { if (_favorite == value) return; _favorite = value; OnPropertyChanged(); OnPropertyChanged(nameof(FavoriteDisplay)); } }
     [JsonIgnore] public string FavoriteDisplay => Favorite ? "Да" : "Нет";
     [JsonIgnore] public int? LastTcpLatencyMs { get => _lastTcpLatencyMs; private set { _lastTcpLatencyMs = value; OnPropertyChanged(); OnPropertyChanged(nameof(TcpLatencyDisplay)); } }
-    [JsonIgnore] public string? LastTcpProbeError { get => _lastTcpProbeError; private set { _lastTcpProbeError = value; OnPropertyChanged(); OnPropertyChanged(nameof(TcpLatencyDisplay)); } }
-    [JsonIgnore] public string TcpLatencyDisplay => LastTcpLatencyMs.HasValue ? $"TCP {LastTcpLatencyMs.Value} ms" : LastTcpProbeError is not null ? "Ошибка TCP" : "—";
+    [JsonIgnore] public int? LastDnsLatencyMs { get => _lastDnsLatencyMs; private set { _lastDnsLatencyMs = value; OnPropertyChanged(); } }
+    [JsonIgnore] public string? LastTcpProbeError { get => _lastTcpProbeError; private set { _lastTcpProbeError = value; OnPropertyChanged(); OnPropertyChanged(nameof(TcpLatencyDisplay)); OnPropertyChanged(nameof(EndpointProbeDisplay)); } }
+    [JsonIgnore] public string TcpLatencyDisplay => _endpointProbeDisplay;
+    [JsonIgnore] public string EndpointProbeDisplay { get => _endpointProbeDisplay; private set { _endpointProbeDisplay = value; OnPropertyChanged(); OnPropertyChanged(nameof(TcpLatencyDisplay)); } }
+    [JsonIgnore] public string LastProbeDetails { get => _lastProbeDetails; private set { _lastProbeDetails = value; OnPropertyChanged(); } }
     public DateTime AddedAt { get; set; } = DateTime.UtcNow;
     public string Endpoint => string.IsNullOrWhiteSpace(Host) ? Protocol : $"{Host}:{Port}";
-    public void SetTcpProbeResult(int milliseconds) { LastTcpProbeError = null; LastTcpLatencyMs = milliseconds; }
-    public void SetTcpProbeFailure(string message) { LastTcpLatencyMs = null; LastTcpProbeError = message; }
+    public void SetTcpProbeResult(int dnsMilliseconds, int connectMilliseconds, string address)
+    {
+        LastTcpProbeError = null;
+        LastDnsLatencyMs = dnsMilliseconds;
+        LastTcpLatencyMs = connectMilliseconds;
+        EndpointProbeDisplay = $"TCP {connectMilliseconds} ms";
+        LastProbeDetails = $"Адрес: {address}\nDNS: {dnsMilliseconds} ms\nTCP connect: {connectMilliseconds} ms\nЭто не проверка VPN-аутентификации или полной задержки через туннель.";
+    }
+
+    public void SetDnsOnlyProbeResult(int dnsMilliseconds, string address)
+    {
+        LastTcpProbeError = null;
+        LastDnsLatencyMs = dnsMilliseconds;
+        LastTcpLatencyMs = null;
+        EndpointProbeDisplay = $"DNS {dnsMilliseconds} ms · UDP";
+        LastProbeDetails = $"Адрес: {address}\nDNS: {dnsMilliseconds} ms\nUDP-порт не проверялся: обычное TCP-подключение не подходит для Hysteria2, TUIC и WireGuard.";
+    }
+
+    public void SetTcpProbeFailure(string message)
+    {
+        LastTcpLatencyMs = null;
+        LastDnsLatencyMs = null;
+        LastTcpProbeError = message;
+        EndpointProbeDisplay = "Ошибка проверки";
+        LastProbeDetails = message;
+    }
     public string Initials => string.IsNullOrWhiteSpace(Name) ? "TV" : new string(Name.Trim().Take(2).Select(char.ToUpperInvariant).ToArray());
 
     public event PropertyChangedEventHandler? PropertyChanged;
