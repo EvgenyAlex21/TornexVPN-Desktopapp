@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Text.Json.Nodes;
 
 namespace TornexVPN.Desktop.Core;
@@ -249,7 +249,7 @@ public static class XrayConfigConverter
             if (!string.IsNullOrWhiteSpace((string?)reality["show"]) || !string.IsNullOrWhiteSpace((string?)reality["spiderX"])) throw new NotSupportedException("Xray Reality show/spiderX не переносятся.");
             var publicKey = (string?)reality["publicKey"] ?? "";
             byte[] decoded;
-            try { decoded = Convert.FromBase64String(publicKey.Replace('-', '+').Replace('_', '/').PadRight(publicKey.Length + (4 - publicKey.Length % 4) % 4, '=')); }
+            try { decoded = System.Convert.FromBase64String(publicKey.Replace('-', '+').Replace('_', '/').PadRight(publicKey.Length + (4 - publicKey.Length % 4) % 4, '=')); }
             catch { throw new FormatException("Некорректный Reality publicKey."); }
             if (decoded.Length != 32) throw new FormatException("Reality publicKey должен содержать 32 байта.");
             var shortId = ((string?)reality["shortId"] ?? "").ToLowerInvariant();

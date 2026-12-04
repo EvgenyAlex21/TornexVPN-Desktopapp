@@ -1,10 +1,11 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Net.Sockets;
 using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
+using Avalonia.Input.Platform;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
@@ -363,7 +364,7 @@ public sealed partial class MainWindow : Window
         actions.Children.Add(ActionButton("Добавить подписку", AddSubscriptionDialogAsync, false));
         _pageHost.Children.Add(actions);
         var list = new StackPanel { Spacing = 10 };
-        var search = new TextBox { Text = _serverSearch, Watermark = "Поиск по названию, адресу или протоколу…", Padding = new Thickness(14, 11), Background = Brush(Surface), Foreground = Brush(Ink), BorderBrush = Brush(Line), BorderThickness = new Thickness(1) };
+        var search = new TextBox { Text = _serverSearch, PlaceholderText = "Поиск по названию, адресу или протоколу…", Padding = new Thickness(14, 11), Background = Brush(Surface), Foreground = Brush(Ink), BorderBrush = Brush(Line), BorderThickness = new Thickness(1) };
         search.TextChanged += (_, _) => { _serverSearch = search.Text ?? ""; RenderServerList(list); };
         _pageHost.Children.Add(search);
         RenderServerList(list);
@@ -579,7 +580,7 @@ public sealed partial class MainWindow : Window
         var input = new TextBox
         {
             Text = string.Join(Environment.NewLine, values),
-            Watermark = "Одна запись на строку",
+            PlaceholderText = "Одна запись на строку",
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
             MinHeight = 82,
@@ -683,7 +684,7 @@ public sealed partial class MainWindow : Window
         try
         {
             var clipboard = GetTopLevel(this)?.Clipboard;
-            var value = clipboard is null ? null : await clipboard.GetTextAsync();
+            var value = clipboard is null ? null : await clipboard.TryGetTextAsync();
             if (string.IsNullOrWhiteSpace(value)) value = await PromptAsync("Импорт конфигурации", "Вставьте URI, подписку или sing-box JSON", true);
             if (!string.IsNullOrWhiteSpace(value)) await ImportTextAsync(value, "Импорт");
         }
@@ -1005,7 +1006,7 @@ public sealed partial class MainWindow : Window
     {
         var input = new TextBox
         {
-            Watermark = hint,
+            PlaceholderText = hint,
             AcceptsReturn = multiline,
             TextWrapping = multiline ? TextWrapping.Wrap : TextWrapping.NoWrap,
             MinHeight = multiline ? 180 : 40,

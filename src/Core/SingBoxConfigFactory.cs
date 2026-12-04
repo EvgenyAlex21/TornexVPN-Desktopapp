@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace TornexVPN.Desktop.Core;
@@ -51,7 +51,8 @@ public static class SingBoxConfigFactory
         route["rules"] = routeRules;
         SanitizeAndroidRouteRules(routeRules);
         var customRules = BuildCustomRouteRules(settings, proxyTag);
-        foreach (var rule in customRules.Reverse()) routeRules.Insert(0, rule);
+        for (var index = customRules.Count - 1; index >= 0; index--)
+            routeRules.Insert(0, customRules[index]);
         if (settings.BypassLan)
             routeRules.Insert(0, new JsonObject { ["ip_is_private"] = true, ["action"] = "route", ["outbound"] = "direct" });
         if (settings.SniffingEnabled && !routeRules.OfType<JsonObject>().Any(x => (string?)x["action"] == "sniff"))
