@@ -102,8 +102,20 @@ public static class ProfileParser
     {
         var containsXrayOutbound = obj["outbounds"] is JsonArray xrayItems &&
             xrayItems.OfType<JsonObject>().Any(item => item.ContainsKey("protocol") && !item.ContainsKey("type"));
-        if ((obj.ContainsKey("protocol") && !obj.ContainsKey("type")) || containsXrayOutbound)
-            throw new FormatException("Xray JSON в этой Windows-версии пока не конвертируется. Импортируйте ссылку профиля или sing-box JSON.");
+        if (containsXrayOutbound)
+        {
+            var converted = XrayJsonConfigConverter.Convert(obj);
+            var convertedOutbound = converted["outbounds"]?.AsArray().OfType<JsonObject>()
+                .FirstOrDefault(item => S(item, "type") is not ("direct" or "block"));
+            if (convertedOutbound is null) throw new FormatException("После конвертации Xray не найден VPN-outbound.");
+            var xrayHost = S(convertedOutbound, "server");
+            var xrayPort = Int(convertedOutbound, "server_port");
+            var xrayName = S(obj, "remarks");
+            if (xrayName.Length == 0) xrayName = S(obj, "name");
+            if (xrayName.Length == 0) xrayName = S(convertedOutbound, "tag");
+            if (xrayName.Length == 0) xrayName = "Xray JSON";
+            return new NodeProfile { Name = xrayName, Protocol = "JSON", Host = xrayHost, Port = xrayPort, RawConfig = converted.ToJsonString() };
+        }
         var outbound = obj["outbounds"] is JsonArray outbounds
             ? outbounds.OfType<JsonObject>().FirstOrDefault(o => !new[] { "direct", "block", "dns", "selector", "urltest" }.Contains(S(o, "type")))
                 ?? outbounds.OfType<JsonObject>().FirstOrDefault(o => S(o, "type") is "selector" or "urltest")

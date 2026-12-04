@@ -1,4 +1,4 @@
-﻿using Microsoft.Win32;
+using Microsoft.Win32;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -53,6 +53,7 @@ public partial class MainWindow : Window
             _snapshot.Settings.DirectDomains ??= [];
             _snapshot.Settings.ProxyDomains ??= [];
             _snapshot.Settings.BlockedDomains ??= [];
+            _snapshot.Settings.RouteRules ??= [];
             _snapshot.Settings.QuicMode ??= "proxy";
             if (_snapshot.Nodes.Any(n => n is null) || _snapshot.Subscriptions.Any(s => s is null))
                 throw new InvalidDataException("Локальное хранилище содержит пустые записи профиля или подписки. Данные не перезаписывались.");
@@ -609,6 +610,32 @@ public partial class MainWindow : Window
         DirectDomainsBox.Text = string.Join(Environment.NewLine, s.DirectDomains);
         ProxyDomainsBox.Text = string.Join(Environment.NewLine, s.ProxyDomains);
         BlockedDomainsBox.Text = string.Join(Environment.NewLine, s.BlockedDomains);
+        RefreshRouteRulesCount();
+    }
+
+    private void RefreshRouteRulesCount()
+    {
+        if (RouteRulesCountText is not null)
+        {
+            var count = _snapshot.Settings.RouteRules?.Count ?? 0;
+            RouteRulesCountText.Text = count == 0 ? "Пользовательские правила не добавлены." : $"Пользовательских правил: {count}";
+        }
+    }
+
+    private void ManageRouteRules_Click(object sender, RoutedEventArgs e)
+    {
+        if (_engine.IsRunning)
+        {
+            MessageBox.Show(this, "Для изменения правил сначала отключите VPN. Новые правила применяются при следующем запуске туннеля.", "Маршрутизация", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var dialog = new RouteRulesWindow(_snapshot.Settings.RouteRules) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        _snapshot.Settings.RouteRules = dialog.ResultRules.ToList();
+        RefreshRouteRulesCount();
+        SaveSnapshot();
+        FooterStatus.Text = $"Сохранено пользовательских правил: {_snapshot.Settings.RouteRules.Count}.";
+        AppendLog($"Пользовательские правила маршрутизации обновлены: {_snapshot.Settings.RouteRules.Count}.");
     }
 
     private static void SelectCombo(System.Windows.Controls.ComboBox combo, string value)
@@ -632,6 +659,7 @@ public partial class MainWindow : Window
             DirectDomains = ParseDomainLines(DirectDomainsBox.Text),
             ProxyDomains = ParseDomainLines(ProxyDomainsBox.Text),
             BlockedDomains = ParseDomainLines(BlockedDomainsBox.Text),
+            RouteRules = _snapshot.Settings.RouteRules ?? [],
             AutoReconnect = AutoReconnectCheck.IsChecked == true, LogLevel = _snapshot.Settings.LogLevel,
             TunIPv4 = _snapshot.Settings.TunIPv4, TunIPv6 = _snapshot.Settings.TunIPv6
         };
@@ -650,6 +678,7 @@ public partial class MainWindow : Window
             _ = SingBoxConfigBuilder.NormalizeDomainList(settings.DirectDomains);
             _ = SingBoxConfigBuilder.NormalizeDomainList(settings.ProxyDomains);
             _ = SingBoxConfigBuilder.NormalizeDomainList(settings.BlockedDomains);
+            _ = RoutingPolicyCompiler.Compile(settings.RouteRules, "proxy");
             _snapshot.Settings = settings;
             SaveSnapshot();
             FooterStatus.Text = "Настройки сохранены.";

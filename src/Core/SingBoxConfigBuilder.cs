@@ -72,7 +72,8 @@ public static class SingBoxConfigBuilder
         var proxyDomains = NormalizeDomainList(settings.ProxyDomains);
         var blockedDomains = NormalizeDomainList(settings.BlockedDomains);
         var rules = new JsonArray();
-        if (directDomains.Count + proxyDomains.Count + blockedDomains.Count > 0 || settings.QuicMode != "proxy")
+        var hasCustomDomainRules = settings.RouteRules?.Any(rule => rule is not null && rule.Domains is { Count: > 0 }) == true;
+        if (directDomains.Count + proxyDomains.Count + blockedDomains.Count > 0 || hasCustomDomainRules || settings.QuicMode != "proxy")
             rules.Add(new JsonObject { ["action"] = "sniff" });
         if (blockedDomains.Count > 0)
             rules.Add(new JsonObject { ["domain_suffix"] = ToJsonArray(blockedDomains), ["action"] = "reject" });
@@ -82,6 +83,8 @@ public static class SingBoxConfigBuilder
             rules.Add(new JsonObject { ["domain_suffix"] = ToJsonArray(proxyDomains), ["action"] = "route", ["outbound"] = finalOutbound });
         if (settings.BypassLan)
             rules.Add(new JsonObject { ["ip_is_private"] = true, ["action"] = "route", ["outbound"] = "direct" });
+        foreach (var customRule in RoutingPolicyCompiler.Compile(settings.RouteRules, finalOutbound))
+            rules.Add(customRule);
         if (settings.QuicMode != "proxy")
         {
             var quic = new JsonObject { ["protocol"] = new JsonArray("quic") };
