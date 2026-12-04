@@ -15,6 +15,8 @@ public sealed class NodeProfile
     public string? SubscriptionId { get; set; }
     public DateTimeOffset AddedAt { get; set; } = DateTimeOffset.UtcNow;
     public long? LastLatencyMs { get; set; }
+    public string? LastProbeStatus { get; set; }
+    public DateTimeOffset? LastProbeAt { get; set; }
 
     [JsonIgnore]
     public string EndpointLabel => string.IsNullOrWhiteSpace(Host) ? "Конфигурация sing-box" : $"{Host}:{Port}";

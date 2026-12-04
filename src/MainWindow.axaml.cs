@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
@@ -13,6 +13,7 @@ using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using TornexVPN.Desktop.Core;
+using TornexVPN.Desktop.Core.Engine;
 using TornexVPN.Desktop.UI;
 
 namespace TornexVPN.Desktop;
@@ -35,6 +36,25 @@ public sealed partial class MainWindow : Window
     private readonly SecureProfileStore _store;
     private readonly SingBoxEngine _engine;
     private readonly SubscriptionClient _subscriptions = new();
+    private readonly TrafficHistoryStore _history;
+    private TrafficHistorySnapshot _historySnapshot = new();
+    private bool _clockTickBusy;
+    private bool _scheduleCheckBusy;
+    private DateTimeOffset _lastAutoRefreshCheckUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastHistorySampleUtc = DateTimeOffset.MinValue;
+    private long _lastTrafficReceivedBytes, _lastTrafficSentBytes;
+    private long _pendingHistoryReceiveBytes, _pendingHistorySendBytes;
+    private long _sessionReceivedBytes, _sessionSentBytes;
+    private DateTimeOffset? _historySessionStartedAt;
+    private string _historySessionServer = "Сервер";
+    private readonly HashSet<string> _subscriptionsRefreshing = new(StringComparer.Ordinal);
+    private bool _bulkProbeRunning;
+    private bool _bulkRefreshRunning;
+    private int _bulkProbeComplete, _bulkProbeTotal;
+    private int _bulkRefreshComplete, _bulkRefreshTotal;
+    private readonly Dictionary<string, DateTimeOffset> _subscriptionRetryAfter = new(StringComparer.Ordinal);
+    private ProgressBar? _bulkProgressBar;
+    private TextBlock? _bulkProgressLabel;
     private readonly AppSnapshot _snapshot;
     private readonly StackPanel _pageHost = new() { Spacing = 16 };
     private readonly StackPanel _navHost = new() { Spacing = 8 };
@@ -74,6 +94,8 @@ public sealed partial class MainWindow : Window
         StartupLog.Write("MainWindow: InitializeComponent завершён.");
 
         _store = store;
+        _history = new TrafficHistoryStore(store.DataDirectory);
+        _ = LoadTrafficHistoryAsync();
         StartupLog.Write("MainWindow: SecureProfileStore назначен.");
         _engine = engine;
         StartupLog.Write("MainWindow: SingBoxEngine назначен.");
@@ -258,16 +280,59 @@ public sealed partial class MainWindow : Window
         _clock = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _clock.Tick += async (_, _) =>
         {
-            _home?.Tick();
-            if (_home is null || _engineStatus.State != TunnelState.Running || _engine.Traffic is not { } monitor) return;
-            var sample = await monitor.SampleAsync();
-            if (sample is null || _home is null) return;
-            _home.UpdateTraffic(new TrafficUiState
+            if (_clockTickBusy) return;
+            _clockTickBusy = true;
+            try
             {
-                Available = true, Source = "clash-api",
-                ReceivedBytes = sample.ReceivedBytes, SentBytes = sample.SentBytes,
-                ReceiveBytesPerSecond = sample.ReceiveBytesPerSecond, SendBytesPerSecond = sample.SendBytesPerSecond
-            });
+                _home?.Tick();
+                if (_engineStatus.State == TunnelState.Running && _engine.Traffic is { } monitor)
+                {
+                    var sample = await monitor.SampleAsync();
+                    if (sample is not null)
+                    {
+                        var deltaDown = Math.Max(0, sample.ReceivedBytes >= _lastTrafficReceivedBytes
+                            ? sample.ReceivedBytes - _lastTrafficReceivedBytes : sample.ReceivedBytes);
+                        var deltaUp = Math.Max(0, sample.SentBytes >= _lastTrafficSentBytes
+                            ? sample.SentBytes - _lastTrafficSentBytes : sample.SentBytes);
+                        _lastTrafficReceivedBytes = sample.ReceivedBytes;
+                        _lastTrafficSentBytes = sample.SentBytes;
+                        _pendingHistoryReceiveBytes += deltaDown;
+                        _pendingHistorySendBytes += deltaUp;
+                        _sessionReceivedBytes += deltaDown;
+                        _sessionSentBytes += deltaUp;
+
+                        _home?.UpdateTraffic(new TrafficUiState
+                        {
+                            Available = true, Source = "clash-api",
+                            ReceivedBytes = sample.ReceivedBytes, SentBytes = sample.SentBytes,
+                            ReceiveBytesPerSecond = sample.ReceiveBytesPerSecond, SendBytesPerSecond = sample.SendBytesPerSecond
+                        });
+
+                        var now = DateTimeOffset.UtcNow;
+                        if (now - _lastHistorySampleUtc >= TimeSpan.FromMinutes(5))
+                        {
+                            await _history.AppendSampleAsync(new TrafficHistorySample
+                            {
+                                At = now, ReceivedBytes = _pendingHistoryReceiveBytes, SentBytes = _pendingHistorySendBytes,
+                                ReceiveBytesPerSecond = sample.ReceiveBytesPerSecond, SendBytesPerSecond = sample.SendBytesPerSecond
+                            });
+                            _pendingHistoryReceiveBytes = 0;
+                            _pendingHistorySendBytes = 0;
+                            _lastHistorySampleUtc = now;
+                            _historySnapshot = await _history.LoadAsync();
+                            if (_page == "settings" && _settingsSection == "statistics") RenderCurrentPage();
+                        }
+                    }
+                }
+                var checkNow = DateTimeOffset.UtcNow;
+                if (checkNow - _lastAutoRefreshCheckUtc >= TimeSpan.FromMinutes(1))
+                {
+                    _lastAutoRefreshCheckUtc = checkNow;
+                    _ = RunScheduledRefreshSafelyAsync();
+                }
+            }
+            catch (Exception ex) { StartupLog.Write("Ошибка фонового обновления статистики/подписок", ex); }
+            finally { _clockTickBusy = false; }
         };
         _clock.Start();
         Navigate("home");
@@ -460,6 +525,8 @@ public sealed partial class MainWindow : Window
             var result = await ProbeNodeAsync(node, _snapshot.Settings);
             _probePingMs = result.Milliseconds;
             node.LastLatencyMs = result.Milliseconds;
+            node.LastProbeStatus = result.Summary;
+            node.LastProbeAt = DateTimeOffset.UtcNow;
             _probeSummary = result.Summary;
             _probeSummaries[node.Id] = result.Summary;
             await SaveSnapshotAsync();
@@ -471,6 +538,15 @@ public sealed partial class MainWindow : Window
             RenderCurrentPage();
         }
     }
+
+    private static bool IsProbeFailure(string summary) =>
+        summary.Contains("ошибка", StringComparison.OrdinalIgnoreCase) ||
+        summary.Contains("недоступ", StringComparison.OrdinalIgnoreCase) ||
+        summary.Contains("таймаут", StringComparison.OrdinalIgnoreCase) ||
+        summary.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
+        summary.Contains("не ответил", StringComparison.OrdinalIgnoreCase) ||
+        summary.Contains("некорректный порт", StringComparison.OrdinalIgnoreCase) ||
+        summary.Contains("нет адреса", StringComparison.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> UdpOnlyProbeProtocols = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -614,7 +690,23 @@ public sealed partial class MainWindow : Window
         actions.Children.Add(ActionButton("Импорт из буфера", ImportFromClipboardAsync, true));
         actions.Children.Add(ActionButton("Импорт файла", ImportFromFileAsync, false));
         actions.Children.Add(ActionButton("Добавить подписку", AddSubscriptionDialogAsync, false));
+        actions.Children.Add(ActionButton("QR из изображения", ImportQrImageAsync, false));
+        actions.Children.Add(ActionButton("Управление серверами", OpenServerManagementAsync, false));
+        actions.Children.Add(ActionButton(_bulkProbeRunning ? "Проверяем…" : "Проверить все", ProbeAllServersAsync, false));
         _pageHost.Children.Add(actions);
+        if (_bulkProbeRunning || _bulkRefreshRunning)
+        {
+            var progress = new StackPanel { Spacing = 6 };
+            var complete = _bulkRefreshRunning ? _bulkRefreshComplete : _bulkProbeComplete;
+            var total = _bulkRefreshRunning ? _bulkRefreshTotal : _bulkProbeTotal;
+            var caption = _bulkRefreshRunning ? "Обновлено подписок" : "Проверено серверов";
+            _bulkProgressLabel = Nx.Label($"{caption}: {complete} из {total}", 11, Nx.Muted);
+            _bulkProgressBar = new ProgressBar { Minimum = 0, Maximum = Math.Max(1, total), Value = complete, Height = 8 };
+            progress.Children.Add(_bulkProgressLabel);
+            progress.Children.Add(_bulkProgressBar);
+            _pageHost.Children.Add(Nx.Card(progress, padding: 12));
+        }
+        else { _bulkProgressBar = null; _bulkProgressLabel = null; }
 
         var list = new StackPanel { Spacing = 10 };
         var search = Nx.SearchField(_serverSearch, value =>
@@ -647,15 +739,27 @@ public sealed partial class MainWindow : Window
         }
         foreach (var subscription in _snapshot.Subscriptions.OrderByDescending(x => x.Pinned))
         {
-            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto") };
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
             var info = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
-            info.Children.Add(Nx.Label(subscription.Name, 14, Nx.Text, FontWeight.SemiBold));
-            info.Children.Add(Nx.Label($"{subscription.NodeIds.Count} серверов · обновлено {subscription.UpdatedAt.ToLocalTime():dd.MM.yyyy HH:mm}", 10, Nx.Muted));
+            info.Children.Add(Nx.Label(subscription.Name + (subscription.Pinned ? "  ★" : ""), 14, Nx.Text, FontWeight.SemiBold));
+            var intervalLabel = subscription.CustomRefreshIntervalMinutes is > 0
+                ? $"интервал {subscription.CustomRefreshIntervalMinutes} мин"
+                : $"общий интервал {Math.Max(30, _snapshot.Settings.SubscriptionRefreshIntervalMinutes)} мин";
+            info.Children.Add(Nx.Label($"{subscription.NodeIds.Count} серверов · {(subscription.Enabled ? "включена" : "отключена")} · {intervalLabel}", 10, Nx.Muted));
+            info.Children.Add(Nx.Label($"Обновлено {subscription.UpdatedAt.ToLocalTime():dd.MM.yyyy HH:mm} · {(subscription.HideServers ? "серверы скрыты" : "серверы видны")}", 10, Nx.Muted));
+            if (!string.IsNullOrWhiteSpace(subscription.Description))
+                info.Children.Add(Nx.Label(subscription.Description, 10, Nx.Muted, maxLines: 2, ellipsis: true, wrap: true));
+            var usage = NxHome.UsageDetails(subscription.Usage, subscription.WebPageUrl, compact: true);
+            if (usage is not null) info.Children.Add(usage);
             Grid.SetColumn(info, 0); row.Children.Add(info);
-            var refresh = ActionButton("Обновить", () => RefreshSubscriptionAsync(subscription), false, compact: true);
-            Grid.SetColumn(refresh, 1); row.Children.Add(refresh);
-            var remove = ActionButton("Удалить", () => RemoveSubscription(subscription), false, compact: true);
-            Grid.SetColumn(remove, 2); row.Children.Add(remove);
+            var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+            controls.Children.Add(ActionButton("Изменить", () => EditSubscriptionAsync(subscription), false, compact: true));
+            controls.Children.Add(ActionButton("Ping", () => ProbeSubscriptionAsync(subscription), false, compact: true));
+            controls.Children.Add(ActionButton("↻", () => RefreshSubscriptionAsync(subscription), false, compact: true));
+            controls.Children.Add(ActionButton("×", () => RemoveSubscription(subscription), false, compact: true));
+            if (!string.IsNullOrWhiteSpace(subscription.SupportUrl))
+                controls.Children.Add(ActionButton("↗", () => OpenExternal(subscription.SupportUrl), false, compact: true));
+            Grid.SetColumn(controls, 1); row.Children.Add(controls);
             subs.Children.Add(Nx.Card(row, padding: 14));
         }
         _pageHost.Children.Add(Nx.Card(subs));
@@ -664,10 +768,16 @@ public sealed partial class MainWindow : Window
     private void RenderServerList(StackPanel list)
     {
         list.Children.Clear();
-        var nodesQuery = _snapshot.Nodes.Where(n => string.IsNullOrWhiteSpace(_serverSearch) ||
-            n.Name.Contains(_serverSearch, StringComparison.OrdinalIgnoreCase) ||
-            n.Host.Contains(_serverSearch, StringComparison.OrdinalIgnoreCase) ||
-            n.Protocol.Contains(_serverSearch, StringComparison.OrdinalIgnoreCase));
+        var subscriptionsById = _snapshot.Subscriptions.ToDictionary(x => x.Id, StringComparer.Ordinal);
+        var nodesQuery = _snapshot.Nodes.Where(n =>
+        {
+            if (n.SubscriptionId is { } subscriptionId && subscriptionsById.TryGetValue(subscriptionId, out var owner) &&
+                (!owner.Enabled || owner.HideServers)) return false;
+            return string.IsNullOrWhiteSpace(_serverSearch) ||
+                n.Name.Contains(_serverSearch, StringComparison.OrdinalIgnoreCase) ||
+                n.Host.Contains(_serverSearch, StringComparison.OrdinalIgnoreCase) ||
+                n.Protocol.Contains(_serverSearch, StringComparison.OrdinalIgnoreCase);
+        });
         nodesQuery = _snapshot.Settings.ServerPingFilter switch
         {
             "fast" => nodesQuery.Where(n => n.LastLatencyMs is <= 100),
@@ -708,8 +818,12 @@ public sealed partial class MainWindow : Window
             text.Children.Add(Nx.Label($"{node.EndpointLabel}  ·  {node.Protocol}", 11, Nx.Muted, maxLines: 1, ellipsis: true));
             if (_probeRunning && _probeNodeId == node.Id)
                 text.Children.Add(Nx.Label("Проверяем узел…", 10, Nx.Amber));
-            else if (_probeSummaries.TryGetValue(node.Id, out var probeSummary))
-                text.Children.Add(Nx.Label(probeSummary, 10, probeSummary.StartsWith("Ошибка", StringComparison.OrdinalIgnoreCase) || probeSummary.Contains("недоступен", StringComparison.OrdinalIgnoreCase) || probeSummary.Contains("Таймаут", StringComparison.OrdinalIgnoreCase) ? Nx.Red : Nx.Muted, maxLines: 2, ellipsis: true));
+            else
+            {
+                var probeSummary = _probeSummaries.GetValueOrDefault(node.Id) ?? node.LastProbeStatus;
+                if (!string.IsNullOrWhiteSpace(probeSummary))
+                    text.Children.Add(Nx.Label(probeSummary, 10, IsProbeFailure(probeSummary) ? Nx.Red : Nx.Muted, maxLines: 2, ellipsis: true));
+            }
             if (selected) text.Children.Add(Nx.Pill("ВЫБРАН", Nx.Cyan));
             Grid.SetColumn(text, 1); grid.Children.Add(text);
 
@@ -1162,18 +1276,63 @@ public sealed partial class MainWindow : Window
 
     private void BuildStatisticsSettings()
     {
-        var root = SettingsSection("Статистика", "Состояние текущего клиента и доступные данные");
+        var root = SettingsSection("Историческая статистика", "Локальная история VPN-сеансов и трафика · хранение до 90 дней");
+        var samples = _historySnapshot.Samples.OrderBy(x => x.At).ToList();
+        var sessions = _historySnapshot.Sessions.OrderByDescending(x => x.StartedAt).ToList();
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-30);
+        var recent = samples.Where(x => x.At >= cutoff).ToList();
+        var received = recent.Sum(x => Math.Max(0, x.ReceivedBytes));
+        var sent = recent.Sum(x => Math.Max(0, x.SentBytes));
+        var activeSessions = sessions.Count(x => x.StartedAt >= cutoff);
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), RowDefinitions = new RowDefinitions("Auto,Auto") };
-        AddStat(grid, 0, "Серверы", _snapshot.Nodes.Count.ToString());
-        AddStat(grid, 1, "Подписки", _snapshot.Subscriptions.Count.ToString());
-        AddStat(grid, 0, "Состояние", _engineStatus.State switch { TunnelState.Running => "ONLINE", TunnelState.Starting => "START", TunnelState.Reconnecting => "RETRY", TunnelState.Failed => "ERROR", _ => "OFFLINE" });
-        AddStat(grid, 1, "Выбранный сервер", SelectedNode()?.Name ?? "Не выбран");
+        AddStat(grid, 0, "ЗАГРУЖЕНО · 30 ДНЕЙ", FormatBytes(received));
+        AddStat(grid, 1, "ОТПРАВЛЕНО · 30 ДНЕЙ", FormatBytes(sent));
+        AddStat(grid, 0, "СЕАНСОВ · 30 ДНЕЙ", activeSessions.ToString());
+        AddStat(grid, 1, "ЗАПИСЕЙ ТРАФИКА", samples.Count.ToString());
         Grid.SetRow(grid.Children[2], 1); Grid.SetRow(grid.Children[3], 1);
         root.Children.Add(Card(grid));
+
+        var traffic = new StackPanel { Spacing = 8 };
+        traffic.Children.Add(SectionTitle("ТРАФИК ПО ДНЯМ · ПОСЛЕДНИЕ 30 ДНЕЙ"));
+        var daily = samples.Where(x => x.At >= DateTimeOffset.UtcNow.AddDays(-30))
+            .GroupBy(x => x.At.ToLocalTime().Date).OrderByDescending(x => x.Key).Take(30).ToList();
+        if (daily.Count == 0) traffic.Children.Add(Nx.Label("История появится после работы VPN. Трафик записывается каждые пять минут при активном TUN; завершение сеанса фиксируется отдельно.", 12, Nx.Muted, wrap: true));
+        var dailyValues = daily.Select(day => new
+        {
+            Day = day,
+            Down = day.Sum(x => Math.Max(0, x.ReceivedBytes)),
+            Up = day.Sum(x => Math.Max(0, x.SentBytes))
+        }).ToList();
+        var maxDaily = dailyValues.Count == 0 ? 1L : Math.Max(1L, dailyValues.Max(x => x.Down + x.Up));
+        foreach (var value in dailyValues)
+        {
+            var line = new StackPanel { Spacing = 3 };
+            line.Children.Add(Nx.Label(value.Day.Key.ToString("dd.MM.yyyy"), 12, Nx.Text, FontWeight.SemiBold));
+            line.Children.Add(new ProgressBar
+            {
+                Minimum = 0, Maximum = maxDaily, Value = value.Down + value.Up,
+                Height = 8, Background = Brush(SurfaceHigh), Foreground = Brush(Cyan)
+            });
+            line.Children.Add(Nx.Label($"↓ {FormatBytes(value.Down)}   ↑ {FormatBytes(value.Up)}", 11, Nx.Muted));
+            traffic.Children.Add(line);
+        }
+        root.Children.Add(Card(traffic));
+
+        var sessionPanel = new StackPanel { Spacing = 8 };
+        sessionPanel.Children.Add(SectionTitle("ПОСЛЕДНИЕ VPN-СЕАНСЫ"));
+        if (sessions.Count == 0) sessionPanel.Children.Add(Nx.Label("Завершённые VPN-сеансы ещё не записаны.", 12, Nx.Muted));
+        foreach (var session in sessions.Take(20))
+        {
+            var ended = session.EndedAt?.ToLocalTime().ToString("dd.MM.yyyy HH:mm") ?? "ещё идёт";
+            var duration = session.Duration;
+            var durationText = duration.TotalHours >= 1 ? $"{(int)duration.TotalHours} ч {duration.Minutes} мин" : $"{Math.Max(0, (int)duration.TotalMinutes)} мин";
+            sessionPanel.Children.Add(Nx.Label($"{session.ServerName} · {session.StartedAt.ToLocalTime():dd.MM.yyyy HH:mm} — {ended}", 12, Nx.Text, FontWeight.SemiBold, wrap: true));
+            sessionPanel.Children.Add(Nx.Label($"{durationText} · ↓ {FormatBytes(session.ReceivedBytes)} · ↑ {FormatBytes(session.SentBytes)}{(string.IsNullOrWhiteSpace(session.EndReason) ? "" : " · " + session.EndReason)}", 10, Nx.Muted, wrap: true));
+        }
+        root.Children.Add(Card(sessionPanel));
         root.Children.Add(Card(Nx.Column(8,
-            Nx.Label("Текущая скорость и объём трафика", 14, Nx.Text, FontWeight.SemiBold),
-            Nx.Label("Онлайн-график входящего и исходящего трафика находится на главном экране и обновляется во время активного TUN-сеанса. Исторический график после перезапуска Windows-клиент пока не хранит.", 12, Nx.Muted, wrap: true),
-            ActionButton("Открыть главный экран", () => Navigate("home"), true))));
+            Nx.Label("Данные сохраняются локально в traffic-history.json в каталоге данных Tornex. Хранится до 90 дней; статистика не отправляется на сервер.", 11, Nx.Muted, wrap: true),
+            ActionButton("Очистить историю", ClearTrafficHistoryAsync, false))));
         _pageHost.Children.Add(root);
     }
 
@@ -1199,22 +1358,36 @@ public sealed partial class MainWindow : Window
         behaviour.Children.Add(SettingToggle("Автоматически переподключать VPN после изменения параметров", "Перезапускать активный sing-box при изменении DNS, TUN, правил и сетевых параметров.", settings.RestartOnSettingsChange, async v => { settings.RestartOnSettingsChange = v; await SaveSettingsAndNotify("Поведение"); }));
         behaviour.Children.Add(SettingToggle("Подтверждать удаление", "Запрашивать подтверждение перед удалением профиля или подписки.", settings.ConfirmDelete, async v => { settings.ConfirmDelete = v; await SaveSettingsAndNotify("Поведение"); }));
         behaviour.Children.Add(SettingToggle("Обновлять подписки при запуске", "Запрашивать обновления для включённых подписок после старта.", settings.AutoRefreshOnLaunch, async v => { settings.AutoRefreshOnLaunch = v; await SaveSettingsAndNotify("Подписки"); }));
+        behaviour.Children.Add(SettingToggle("Автообновление по расписанию", "Обновлять включённые подписки, пока Tornex запущен. Приложение должно оставаться открытым.", settings.AutoRefreshSubscriptions, async v => { settings.AutoRefreshSubscriptions = v; _lastAutoRefreshCheckUtc = DateTimeOffset.MinValue; await SaveSettingsAndNotify("Подписки"); }));
+        behaviour.Children.Add(SettingToggle("Показывать сообщение об успешном обновлении", "Отображать результат автообновления в строке состояния Tornex.", settings.NotifyOnSubscriptionUpdate, async v => { settings.NotifyOnSubscriptionUpdate = v; await SaveSettingsAndNotify("Подписки"); }));
+        behaviour.Children.Add(SettingToggle("Отправлять HWID в Cookie", "Передавать случайный ID установки в Cookie HWID только при явном согласии.", settings.SendHwidInCookie, async v => { settings.SendHwidInCookie = v; await SaveSettingsAndNotify("Подписки"); }));
         behaviour.Children.Add(SettingToggle("Разрешать небезопасные TLS-сертификаты подписок", "Отключает проверку сертификатов при загрузке подписок. Используйте только для доверенного источника.", settings.AllowInsecureSubscriptionCertificates, async v => { settings.AllowInsecureSubscriptionCertificates = v; await SaveSettingsAndNotify("Подписки"); }));
         root.Children.Add(Card(behaviour));
 
         var sub = new StackPanel { Spacing = 10 };
         sub.Children.Add(SectionTitle("ОБНОВЛЕНИЕ ПОДПИСОК"));
-        var interval = SettingsInput(settings.SubscriptionRefreshIntervalMinutes.ToString(), "1440");
+        var interval = SettingsInput(Math.Clamp(settings.SubscriptionRefreshIntervalMinutes / 60, 1, 730).ToString(), "24");
         var timeout = SettingsInput(settings.SubscriptionTimeoutSeconds.ToString(), "15");
-        var agent = SettingsInput(settings.SubscriptionUserAgent, "TornexVPN/1.1.1 Windows");
-        sub.Children.Add(Nx.Label("Интервал автообновления, минут", 11, Nx.Muted)); sub.Children.Add(interval);
+        var agent = SettingsInput(settings.SubscriptionUserAgent, "TornexVPN/1.1.1 Windows"); agent.MaxLength = 256;
+        sub.Children.Add(Nx.Label("Общий интервал автообновления, часов (1–730)", 11, Nx.Muted)); sub.Children.Add(interval);
+        sub.Children.Add(Nx.Label("Для отдельной подписки можно задать собственный интервал в её редакторе. Он имеет приоритет над общим.", 10, Nx.Muted, wrap: true));
         sub.Children.Add(Nx.Label("Таймаут запроса, секунд", 11, Nx.Muted)); sub.Children.Add(timeout);
         sub.Children.Add(Nx.Label("User-Agent", 11, Nx.Muted)); sub.Children.Add(agent);
         sub.Children.Add(ActionButton("Сохранить настройки подписок", async () =>
         {
-            if (int.TryParse(interval.Text, out var i)) settings.SubscriptionRefreshIntervalMinutes = Math.Clamp(i, 30, 43800);
-            if (int.TryParse(timeout.Text, out var t)) settings.SubscriptionTimeoutSeconds = Math.Clamp(t, 5, 60);
-            settings.SubscriptionUserAgent = string.IsNullOrWhiteSpace(agent.Text) ? "TornexVPN/1.1.1 Windows" : agent.Text.Trim();
+            if (!int.TryParse(interval.Text, out var i) || i is < 1 or > 730)
+            {
+                await ShowMessageAsync("Некорректный интервал", "Введите целое число от 1 до 730 часов.");
+                return;
+            }
+            settings.SubscriptionRefreshIntervalMinutes = i * 60;
+            if (!int.TryParse(timeout.Text, out var t) || t is < 5 or > 60)
+            {
+                await ShowMessageAsync("Некорректный тайм-аут", "Введите целое число от 5 до 60 секунд.");
+                return;
+            }
+            settings.SubscriptionTimeoutSeconds = t;
+            settings.SubscriptionUserAgent = string.IsNullOrWhiteSpace(agent.Text) ? "TornexVPN/1.1.1 Windows" : agent.Text.Trim().Replace("\r", " ").Replace("\n", " ");
             await SaveSettingsAndNotify("Подписки");
         }, true));
         root.Children.Add(Card(sub));
@@ -1574,6 +1747,26 @@ public sealed partial class MainWindow : Window
 
     private async Task ImportTextAsync(string input, string sourceName)
     {
+        var trimmed = input.Trim();
+        if (trimmed.StartsWith("tornex-rule-set:", StringComparison.OrdinalIgnoreCase))
+        {
+            await ImportRuleSetPayloadAsync(trimmed);
+            Navigate("routes");
+            return;
+        }
+        if (trimmed.StartsWith("tornex-route:", StringComparison.OrdinalIgnoreCase))
+        {
+            await ImportRoutePayloadAsync(trimmed);
+            Navigate("routes");
+            return;
+        }
+        if (trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            var duplicate = _snapshot.Subscriptions.FirstOrDefault(x => x.Url.Trim().TrimEnd('/').Equals(trimmed.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
+            if (duplicate is not null) throw new InvalidOperationException($"Эта подписка уже добавлена: {duplicate.Name}.");
+            await AddSubscriptionAsync("Подписка из " + sourceName, trimmed);
+            return;
+        }
         var profiles = ProfileImporter.ParseText(input);
         var remaining = Math.Max(0, 2000 - _snapshot.Nodes.Count);
         profiles = profiles.Take(remaining).ToList();
@@ -1586,36 +1779,135 @@ public sealed partial class MainWindow : Window
         Navigate("servers");
     }
 
+    private async Task ImportRuleSetPayloadAsync(string payload)
+    {
+        var urlText = payload[("tornex-rule-set:".Length)..].Trim();
+        if (!TryNormalizeHttpsUrl(urlText, out var url))
+            throw new FormatException("Rule-set из QR должен содержать корректный HTTPS URL без учётных данных.");
+        if (_snapshot.Settings.RemoteRuleSets.Any(x => x.Url.TrimEnd('/').Equals(url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("Этот удалённый rule-set уже добавлен.");
+        if (_snapshot.Settings.RemoteRuleSets.Count >= 20)
+            throw new InvalidOperationException("Достигнут лимит в 20 удалённых rule-set.");
+
+        var item = new RemoteRuleSet
+        {
+            Tag = "imported-" + Guid.NewGuid().ToString("N")[..8],
+            Url = url,
+            Format = url.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ? "source" : "binary",
+            Outbound = "direct",
+            Enabled = true
+        };
+        _snapshot.Settings.RemoteRuleSets.Add(item);
+        try
+        {
+            RoutingPolicyCompiler.BuildRoute(_snapshot.Settings, "proxy");
+            await SaveSnapshotAsync();
+        }
+        catch
+        {
+            _snapshot.Settings.RemoteRuleSets.Remove(item);
+            throw;
+        }
+        await ShowMessageAsync("Rule-set добавлен", $"Добавлен {item.Tag}. Ядро загрузит его при следующем подключении.");
+    }
+
+    private async Task ImportRoutePayloadAsync(string payload)
+    {
+        var encoded = payload[("tornex-route:".Length)..].Trim();
+        if (encoded.Length > 2_000_000) throw new InvalidDataException("QR-маршрутизация превышает допустимый размер.");
+        byte[] decoded;
+        try
+        {
+            var base64 = encoded.Replace('-', '+').Replace('_', '/');
+            if (base64.Length % 4 == 1) throw new FormatException("Неверная длина Base64.");
+            base64 = base64.PadRight(base64.Length + (4 - base64.Length % 4) % 4, '=');
+            decoded = Convert.FromBase64String(base64);
+        }
+        catch (FormatException ex) { throw new FormatException("Некорректная Base64-маршрутизация из QR.", ex); }
+
+        string jsonText;
+        try { jsonText = new UTF8Encoding(false, true).GetString(decoded); }
+        finally { Array.Clear(decoded); }
+
+        var root = System.Text.Json.Nodes.JsonNode.Parse(jsonText) as System.Text.Json.Nodes.JsonObject
+            ?? throw new FormatException("QR маршрутизации должен содержать JSON-объект.");
+        var ruleArray = root["rules"] as System.Text.Json.Nodes.JsonArray
+            ?? (root["route"] as System.Text.Json.Nodes.JsonObject)?["rules"] as System.Text.Json.Nodes.JsonArray
+            ?? throw new FormatException("В JSON QR не найден массив rules или route.rules.");
+
+        var imported = new List<TrafficRouteRule>();
+        for (var index = 0; index < Math.Min(ruleArray.Count, 100); index++)
+        {
+            if (ruleArray[index] is not System.Text.Json.Nodes.JsonObject obj) continue;
+            var domains = new List<string>();
+            foreach (var (key, prefix) in new[]
+            {
+                ("domain", "full:"), ("domain_suffix", ""),
+                ("domain_keyword", "keyword:"), ("domain_regex", "regexp:")
+            })
+            {
+                foreach (var value in ReadJsonStringArray(obj, key))
+                    domains.Add(prefix + value);
+            }
+            var ips = ReadJsonStringArray(obj, "ip_cidr");
+            var ports = ReadJsonStringArray(obj, "port");
+            ports.AddRange(ReadJsonStringArray(obj, "port_range").Select(x => x.Replace(':', '-')));
+            var networkValues = ReadJsonStringArray(obj, "network");
+            var network = networkValues.FirstOrDefault(x => x is "tcp" or "udp") ?? "all";
+            var action = obj["action"]?.ToString() ?? "route";
+            var outboundValue = obj["outbound"]?.ToString() ?? "";
+            var outbound = action.Equals("reject", StringComparison.OrdinalIgnoreCase)
+                ? "block" : outboundValue.Equals("direct", StringComparison.OrdinalIgnoreCase) ? "direct" : "proxy";
+            var portText = string.Join(",", ports.Where(x => !string.IsNullOrWhiteSpace(x)));
+            if (domains.Count == 0 && ips.Count == 0 && portText.Length == 0 && network == "all") continue;
+            imported.Add(new TrafficRouteRule
+            {
+                Name = $"Импортированное правило {index + 1}",
+                Domains = domains,
+                IpCidrs = ips,
+                Ports = portText,
+                Network = network,
+                Outbound = outbound
+            });
+        }
+
+        if (imported.Count == 0)
+            throw new FormatException("QR не содержит поддерживаемых доменных, IP-, портовых или сетевых правил.");
+        var capacity = Math.Max(0, 100 - _snapshot.Settings.RouteRules.Count);
+        if (capacity == 0) throw new InvalidOperationException("Достигнут лимит в 100 пользовательских правил маршрутизации.");
+        var accepted = imported.Take(capacity).ToList();
+        var settings = _snapshot.Settings;
+        var previousPreset = settings.UseTrafficPreset;
+        settings.RouteRules.AddRange(accepted);
+        try
+        {
+            settings.UseTrafficPreset = false;
+            RoutingPolicyCompiler.BuildRoute(settings, "proxy");
+        }
+        catch
+        {
+            settings.RouteRules.RemoveAll(x => accepted.Contains(x));
+            throw;
+        }
+        finally { settings.UseTrafficPreset = previousPreset; }
+        await SaveSnapshotAsync();
+        var truncated = imported.Count - accepted.Count;
+        await ShowMessageAsync("Правила импортированы", $"Добавлено правил: {accepted.Count}.{(truncated > 0 ? $" Пропущено из-за лимита: {truncated}." : "")}");
+    }
+
+    private static List<string> ReadJsonStringArray(System.Text.Json.Nodes.JsonObject obj, string key) =>
+        obj[key] is System.Text.Json.Nodes.JsonArray array
+            ? array.Where(x => x is not null).Select(x => x!.ToString().Trim()).Where(x => x.Length > 0).ToList()
+            : [];
+
     private async Task RefreshSubscriptionsOnLaunchAsync()
     {
         if (!_snapshot.Settings.AutoRefreshOnLaunch) return;
         foreach (var subscription in _snapshot.Subscriptions.Where(x => x.Enabled).ToList())
         {
-            try
-            {
-                var result = await _subscriptions.FetchAsync(subscription.Url, _snapshot.Settings.SubscriptionTimeoutSeconds);
-                var oldNodes = _snapshot.Nodes.Where(n => n.SubscriptionId == subscription.Id).ToList();
-                var capacity = Math.Max(0, 2000 - (_snapshot.Nodes.Count - oldNodes.Count));
-                var replacement = result.Profiles.Take(capacity).ToList();
-                foreach (var old in oldNodes) _snapshot.Nodes.Remove(old);
-                foreach (var node in replacement)
-                {
-                    node.SubscriptionId = subscription.Id;
-                    _snapshot.Nodes.Add(node);
-                }
-                subscription.NodeIds = replacement.Select(n => n.Id).ToList();
-                subscription.UpdatedAt = result.DownloadedAt;
-                subscription.Usage = ParseSubscriptionUsage(result.UserInfo);
-                subscription.WebPageUrl = ParseSubscriptionWebPageUrl(result.WebPageUrl);
-                if (_snapshot.SelectedNodeId is not null && oldNodes.Any(n => n.Id == _snapshot.SelectedNodeId))
-                    _snapshot.SelectedNodeId = replacement.FirstOrDefault()?.Id;
-            }
-            catch (Exception ex)
-            {
-                _messageLine.Text = $"Автообновление «{subscription.Name}»: {ex.Message}";
-            }
+            try { await RefreshSubscriptionDataAsync(subscription); }
+            catch (Exception ex) { _messageLine.Text = $"Автообновление «{subscription.Name}»: {ex.Message}"; }
         }
-        await SaveSnapshotAsync();
         RenderCurrentPage();
     }
 
@@ -1632,7 +1924,7 @@ public sealed partial class MainWindow : Window
         try
         {
             SetBusyMessage($"Загружаем {name}…");
-            var result = await _subscriptions.FetchAsync(url, _snapshot.Settings.SubscriptionTimeoutSeconds);
+            var result = await _subscriptions.FetchAsync(url, _snapshot.Settings.SubscriptionTimeoutSeconds, userAgent: _snapshot.Settings.SubscriptionUserAgent, cookie: GetHwidCookieIfEnabled(null), allowInsecureTls: _snapshot.Settings.AllowInsecureSubscriptionCertificates);
             var sub = new SubscriptionProfile
             {
                 Name = name, Url = result.FinalUrl, UpdatedAt = result.DownloadedAt,
@@ -1659,23 +1951,531 @@ public sealed partial class MainWindow : Window
         try
         {
             SetBusyMessage($"Обновляем {subscription.Name}…");
-            var result = await _subscriptions.FetchAsync(subscription.Url, _snapshot.Settings.SubscriptionTimeoutSeconds);
-            var oldNodes = _snapshot.Nodes.Where(n => n.SubscriptionId == subscription.Id).ToList();
-            var replacement = result.Profiles.Take(2000 - (_snapshot.Nodes.Count - oldNodes.Count)).ToList();
-            foreach (var old in oldNodes) _snapshot.Nodes.Remove(old);
-            foreach (var node in replacement) { node.SubscriptionId = subscription.Id; _snapshot.Nodes.Add(node); }
-            subscription.NodeIds = replacement.Select(n => n.Id).ToList();
-            subscription.UpdatedAt = result.DownloadedAt;
-            subscription.Usage = ParseSubscriptionUsage(result.UserInfo);
-            subscription.WebPageUrl = ParseSubscriptionWebPageUrl(result.WebPageUrl);
-            if (_snapshot.SelectedNodeId is not null && oldNodes.Any(n => n.Id == _snapshot.SelectedNodeId))
-                _snapshot.SelectedNodeId = replacement.FirstOrDefault()?.Id;
-            await SaveSnapshotAsync();
-            await ShowMessageAsync("Подписка обновлена", $"Получено серверов: {replacement.Count}.");
+            var count = await RefreshSubscriptionDataAsync(subscription);
+            _subscriptionRetryAfter.Remove(subscription.Id);
+            await ShowMessageAsync("Подписка обновлена", $"Получено серверов: {count}.");
             Navigate("servers");
         }
         catch (Exception ex) { await ShowMessageAsync("Обновление подписки", ex.Message); }
         finally { _busy = false; }
+    }
+
+    private async Task<SubscriptionFetchResult> FetchSubscriptionAsync(SubscriptionProfile? subscription)
+    {
+        var settings = _snapshot.Settings;
+        var url = subscription?.Url ?? throw new ArgumentNullException(nameof(subscription));
+        return await _subscriptions.FetchAsync(url, settings.SubscriptionTimeoutSeconds,
+            userAgent: settings.SubscriptionUserAgent,
+            cookie: GetHwidCookieIfEnabled(subscription),
+            allowInsecureTls: settings.AllowInsecureSubscriptionCertificates || (subscription?.AllowInsecureTls ?? false));
+    }
+
+    private string? GetHwidCookieIfEnabled(SubscriptionProfile? subscription)
+    {
+        if (!_snapshot.Settings.SendHwidInCookie && !(subscription?.SendHwidCookie ?? false)) return null;
+        var path = Path.Combine(_store.DataDirectory, "subscription-hwid.txt");
+        string token;
+        try
+        {
+            if (File.Exists(path)) token = File.ReadAllText(path).Trim();
+            else { token = Guid.NewGuid().ToString("N"); File.WriteAllText(path, token); }
+        }
+        catch { token = ""; }
+        if (token.Length < 16) return null;
+        return "HWID=" + token;
+    }
+
+    private async Task<int> RefreshSubscriptionDataAsync(SubscriptionProfile subscription)
+    {
+        if (!_subscriptionsRefreshing.Add(subscription.Id)) return subscription.NodeIds.Count;
+        try
+        {
+            var result = await FetchSubscriptionAsync(subscription);
+            if (result.Profiles.Count == 0)
+                throw new InvalidOperationException("Подписка вернула пустой список профилей. Старые серверы сохранены.");
+            var oldNodes = _snapshot.Nodes.Where(n => n.SubscriptionId == subscription.Id).ToList();
+            var oldByConfig = oldNodes.GroupBy(n => n.RawConfig.Trim(), StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => new Queue<NodeProfile>(g), StringComparer.Ordinal);
+            var capacity = Math.Max(0, 2000 - (_snapshot.Nodes.Count - oldNodes.Count));
+            if (capacity == 0)
+                throw new InvalidOperationException("Достигнут общий лимит в 2000 серверов. Старые серверы подписки сохранены.");
+            var replacements = result.Profiles.Take(capacity).ToList();
+            var selectedOldId = _snapshot.SelectedNodeId;
+            string? selectedReplacementId = null;
+            foreach (var node in replacements)
+            {
+                node.SubscriptionId = subscription.Id;
+                if (oldByConfig.TryGetValue(node.RawConfig.Trim(), out var queue) && queue.Count > 0)
+                {
+                    var previous = queue.Dequeue();
+                    node.Id = previous.Id;
+                    node.Name = previous.Name;
+                    node.Favorite = previous.Favorite;
+                    node.AddedAt = previous.AddedAt;
+                    node.LastLatencyMs = previous.LastLatencyMs;
+                    node.LastProbeStatus = previous.LastProbeStatus;
+                    node.LastProbeAt = previous.LastProbeAt;
+                }
+                if (oldNodes.Any(old => old.Id == selectedOldId && old.RawConfig.Trim() == node.RawConfig.Trim()))
+                    selectedReplacementId = node.Id;
+            }
+            foreach (var old in oldNodes) _snapshot.Nodes.Remove(old);
+            _snapshot.Nodes.AddRange(replacements);
+            subscription.NodeIds = replacements.Select(n => n.Id).ToList();
+            subscription.UpdatedAt = result.DownloadedAt;
+            subscription.Usage = ParseSubscriptionUsage(result.UserInfo);
+            subscription.WebPageUrl = ParseSubscriptionWebPageUrl(result.WebPageUrl);
+            if (oldNodes.Any(n => n.Id == selectedOldId))
+                _snapshot.SelectedNodeId = selectedReplacementId ?? replacements.FirstOrDefault()?.Id ?? _snapshot.Nodes.FirstOrDefault()?.Id;
+            foreach (var old in oldNodes.Where(x => !replacements.Any(n => n.Id == x.Id))) _probeSummaries.Remove(old.Id);
+            await SaveSnapshotAsync();
+            return replacements.Count;
+        }
+        finally { _subscriptionsRefreshing.Remove(subscription.Id); }
+    }
+
+    private async Task RunScheduledRefreshSafelyAsync()
+    {
+        try { await CheckScheduledSubscriptionsAsync(); }
+        catch (Exception ex) { StartupLog.Write("Ошибка планировщика подписок", ex); }
+    }
+
+    private async Task CheckScheduledSubscriptionsAsync()
+    {
+        if (_scheduleCheckBusy || !_snapshot.Settings.AutoRefreshSubscriptions) return;
+        _scheduleCheckBusy = true;
+        var changed = false;
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            foreach (var sub in _snapshot.Subscriptions.Where(x => x.Enabled).ToList())
+            {
+                var minutes = Math.Clamp(sub.CustomRefreshIntervalMinutes ?? _snapshot.Settings.SubscriptionRefreshIntervalMinutes, 30, 43800);
+                if (now - sub.UpdatedAt < TimeSpan.FromMinutes(minutes)) continue;
+                if (_subscriptionRetryAfter.TryGetValue(sub.Id, out var retryAt) && now < retryAt) continue;
+                try
+                {
+                    var count = await RefreshSubscriptionDataAsync(sub);
+                    changed = true;
+                    _subscriptionRetryAfter.Remove(sub.Id);
+                    if (_snapshot.Settings.NotifyOnSubscriptionUpdate)
+                        _messageLine.Text = $"Подписка обновлена: {sub.Name} · серверов: {count}.";
+                }
+                catch (Exception ex)
+                {
+                    // Avoid retrying a broken URL every minute; next attempt is in 30 minutes.
+                    _subscriptionRetryAfter[sub.Id] = now.AddMinutes(30);
+                    _messageLine.Text = $"Не удалось обновить {sub.Name}: {ex.Message}";
+                }
+            }
+        }
+        finally
+        {
+            _scheduleCheckBusy = false;
+            if (changed) RenderCurrentPage();
+        }
+    }
+
+    private async Task EditSubscriptionAsync(SubscriptionProfile subscription)
+    {
+        var originalUrl = subscription.Url;
+        var dialog = new Window
+        {
+            Title = "Настройки подписки", Width = 560, Height = 760, MinWidth = 480,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = Brush(Bg), CanResize = true
+        };
+        TextBox Field(string text, string hint = "") => new()
+        {
+            Text = text, PlaceholderText = hint, MinHeight = 38, Padding = new Thickness(10),
+            Background = Brush(SurfaceHigh), Foreground = Brush(Ink), BorderBrush = Brush(Line), BorderThickness = new Thickness(1)
+        };
+        var name = Field(subscription.Name, "Название"); name.MaxLength = 256;
+        var url = Field(subscription.Url, "https://example.com/subscription"); url.MaxLength = 2048;
+        var description = Field(subscription.Description, "Описание");
+        description.AcceptsReturn = true; description.TextWrapping = TextWrapping.Wrap; description.MinHeight = 68; description.MaxLength = 1000;
+        var support = Field(subscription.SupportUrl ?? "", "https://example.com/support"); support.MaxLength = 2048;
+        var interval = Field(subscription.CustomRefreshIntervalMinutes?.ToString() ?? "", "Пусто = общий интервал"); interval.MaxLength = 5;
+        var enabled = new CheckBox { Content = "Подписка включена", IsChecked = subscription.Enabled, Foreground = Brush(Ink) };
+        var pinned = new CheckBox { Content = "Закрепить подписку", IsChecked = subscription.Pinned, Foreground = Brush(Ink) };
+        var hide = new CheckBox { Content = "Скрывать серверы из списка", IsChecked = subscription.HideServers, Foreground = Brush(Ink) };
+        var showHome = new CheckBox { Content = "Показывать на главном экране", IsChecked = subscription.ShowOnHome, Foreground = Brush(Ink) };
+        var insecure = new CheckBox { Content = "Разрешить недоверенный TLS для этой подписки", IsChecked = subscription.AllowInsecureTls, Foreground = Brush(Ink) };
+        var hwid = new CheckBox { Content = "Отправлять HWID Cookie этой подписке", IsChecked = subscription.SendHwidCookie, Foreground = Brush(Ink) };
+        var error = Nx.Label("", 11, Nx.Red, wrap: true);
+        var panel = new StackPanel { Margin = new Thickness(20), Spacing = 9 };
+        panel.Children.Add(Nx.Label("Название", 11, Nx.Muted)); panel.Children.Add(name);
+        panel.Children.Add(Nx.Label("HTTPS URL", 11, Nx.Muted)); panel.Children.Add(url);
+        panel.Children.Add(Nx.Label("Описание", 11, Nx.Muted)); panel.Children.Add(description);
+        panel.Children.Add(Nx.Label("Ссылка поддержки", 11, Nx.Muted)); panel.Children.Add(support);
+        panel.Children.Add(Nx.Label("Индивидуальный интервал обновления, минут (30–43800)", 11, Nx.Muted)); panel.Children.Add(interval);
+        panel.Children.Add(enabled); panel.Children.Add(pinned); panel.Children.Add(hide); panel.Children.Add(showHome);
+        panel.Children.Add(insecure); panel.Children.Add(hwid); panel.Children.Add(error);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8 };
+        buttons.Children.Add(ActionButton("Отмена", () => dialog.Close(), false));
+        buttons.Children.Add(ActionButton("Сохранить", () =>
+        {
+            var normalizedName = (name.Text ?? "").Trim();
+            if (normalizedName.Length == 0) { error.Text = "Введите название подписки."; return; }
+            var normalizedUrl = (url.Text ?? "").Trim();
+            if (!TryNormalizeHttpsUrl(normalizedUrl, out var validUrl)) { error.Text = "Укажите корректный HTTPS URL без логина и пароля (до 2048 символов)."; return; }
+            var supportText = (support.Text ?? "").Trim();
+            string? validSupport = null;
+            if (supportText.Length > 0)
+            {
+                if (!TryNormalizeHttpsUrl(supportText, out var parsedSupport)) { error.Text = "Ссылка поддержки должна быть корректным HTTPS URL."; return; }
+                validSupport = parsedSupport;
+            }
+            var customInterval = (interval.Text ?? "").Trim();
+            int? parsedInterval = null;
+            if (customInterval.Length > 0)
+            {
+                if (!int.TryParse(customInterval, out var parsed) || parsed is < 30 or > 43800)
+                { error.Text = "Интервал должен быть числом от 30 до 43800 минут."; return; }
+                parsedInterval = parsed;
+            }
+            var duplicate = _snapshot.Subscriptions.FirstOrDefault(x => x.Id != subscription.Id && x.Url.TrimEnd('/').Equals(validUrl.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
+            if (duplicate is not null) { error.Text = "Такая подписка уже существует."; return; }
+            subscription.Name = normalizedName;
+            subscription.Url = validUrl;
+            subscription.Description = (description.Text ?? "").Trim();
+            subscription.SupportUrl = validSupport;
+            subscription.CustomRefreshIntervalMinutes = parsedInterval;
+            subscription.Enabled = enabled.IsChecked == true;
+            subscription.Pinned = pinned.IsChecked == true;
+            subscription.HideServers = hide.IsChecked == true;
+            subscription.ShowOnHome = showHome.IsChecked == true;
+            subscription.AllowInsecureTls = insecure.IsChecked == true;
+            subscription.SendHwidCookie = hwid.IsChecked == true;
+            dialog.Close(true);
+        }, true));
+        panel.Children.Add(buttons);
+        dialog.Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var saved = await dialog.ShowDialog<bool>(this);
+        if (!saved) return;
+        var urlChanged = !string.Equals(originalUrl.TrimEnd('/'), subscription.Url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
+        await SaveSnapshotAsync();
+        _subscriptionRetryAfter.Remove(subscription.Id);
+        RenderCurrentPage();
+        if (urlChanged && subscription.Enabled)
+        {
+            try
+            {
+                SetBusyMessage($"Загружаем обновлённую подписку {subscription.Name}…");
+                var count = await RefreshSubscriptionDataAsync(subscription);
+                await ShowMessageAsync("Подписка обновлена", $"Адрес изменён. Получено серверов: {count}.");
+            }
+            catch (Exception ex) { await ShowMessageAsync("Адрес сохранён, но обновить подписку не удалось", ex.Message); }
+            finally { _busy = false; }
+            RenderCurrentPage();
+        }
+    }
+
+    private static bool TryNormalizeHttpsUrl(string value, out string normalized)
+    {
+        normalized = "";
+        if (value.Length > 2048 || !Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+            string.IsNullOrWhiteSpace(uri.Host) || !string.IsNullOrEmpty(uri.UserInfo)) return false;
+        normalized = uri.AbsoluteUri;
+        return true;
+    }
+
+    private async Task ImportQrImageAsync()
+    {
+        try
+        {
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Загрузить изображение с QR-кодом",
+                AllowMultiple = false,
+                FileTypeFilter = [new FilePickerFileType("Изображения QR") { Patterns = ["*.png", "*.jpg", "*.jpeg", "*.bmp"] }]
+            });
+            if (files.Count == 0) return;
+            var path = files[0].Path.LocalPath;
+            var payload = await Task.Run(() => QrImageDecoder.DecodeFile(path));
+            await ImportTextAsync(payload, "QR · " + Path.GetFileName(path));
+        }
+        catch (Exception ex) { await ShowMessageAsync("Импорт QR-кода", "Не удалось прочитать QR-изображение или импортировать его содержимое.\n" + ex.Message); }
+    }
+
+    private async Task RestartVpnAsync()
+    {
+        if (_engineStatus.State is not (TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting))
+        {
+            await ShowMessageAsync("Перезапуск VPN", "VPN сейчас не подключён.");
+            return;
+        }
+        var node = SelectedNode();
+        if (node is null) { await ShowMessageAsync("Перезапуск VPN", "Не выбран сервер для повторного подключения."); return; }
+        if (_busy) return;
+        _busy = true; RenderCurrentPage();
+        try
+        {
+            await _engine.DisconnectAsync();
+            await _engine.ConnectAsync(node, _snapshot.Settings);
+            _messageLine.Text = "VPN перезапущен.";
+        }
+        catch (Exception ex) { await ShowMessageAsync("Не удалось перезапустить VPN", ex.Message); }
+        finally { _busy = false; RenderCurrentPage(); }
+    }
+
+    private async Task OpenServerManagementAsync()
+    {
+        var action = await ChooseAsync("Массовое управление серверами", [
+            "Перезапустить VPN", "Проверить доступность всех серверов", "Удалить дубликаты конфигураций", "Удалить нерабочие серверы",
+            "Экспортировать все конфигурации в буфер", "Сортировать по результатам ping", "Очистить результаты проверок",
+            "Обновить все подписки", "Удалить все серверы и подписки", "Отмена"]);
+        switch (action)
+        {
+            case 0: await RestartVpnAsync(); break;
+            case 1: await ProbeAllServersAsync(); break;
+            case 2: await RemoveDuplicateProfilesAsync(); break;
+            case 3: await DeleteFailedProfilesAsync(); break;
+            case 4: await ExportAllProfilesAsync(); break;
+            case 5:
+                _snapshot.Settings.ServerSortOrder = "ping"; _snapshot.Settings.PingResultSortOrder = "time";
+                await SaveSnapshotAsync(); RenderCurrentPage(); break;
+            case 6: await ClearProbeResultsAsync(); break;
+            case 7: await RefreshAllSubscriptionsAsync(); break;
+            case 8: await DeleteAllProfilesAsync(); break;
+        }
+    }
+
+    private async Task ProbeSubscriptionAsync(SubscriptionProfile subscription)
+    {
+        if (!subscription.Enabled)
+        {
+            await ShowMessageAsync("Проверка подписки", "Сначала включите эту подписку.");
+            return;
+        }
+        var nodes = _snapshot.Nodes.Where(n => n.SubscriptionId == subscription.Id).ToList();
+        if (nodes.Count == 0) { await ShowMessageAsync("Проверка подписки", "У подписки пока нет серверов."); return; }
+        var completed = 0;
+        foreach (var batch in nodes.Chunk(6))
+        {
+            var results = await Task.WhenAll(batch.Select(async node => (Node: node, Result: await ProbeNodeAsync(node, _snapshot.Settings))));
+            foreach (var item in results)
+            {
+                item.Node.LastLatencyMs = item.Result.Milliseconds;
+                item.Node.LastProbeStatus = item.Result.Summary;
+                item.Node.LastProbeAt = DateTimeOffset.UtcNow;
+                _probeSummaries[item.Node.Id] = item.Result.Summary;
+                completed++;
+            }
+        }
+        await SaveSnapshotAsync(); RenderCurrentPage();
+        await ShowMessageAsync("Проверка подписки завершена", $"{subscription.Name}: проверено серверов {completed}.");
+    }
+
+    private async Task ProbeAllServersAsync()
+    {
+        if (_bulkProbeRunning || _bulkRefreshRunning) return;
+        var nodes = _snapshot.Nodes.Where(n => n.SubscriptionId is null || _snapshot.Subscriptions.Any(s => s.Id == n.SubscriptionId && s.Enabled)).ToList();
+        if (nodes.Count == 0) { await ShowMessageAsync("Проверка серверов", "Нет включённых серверов для проверки."); return; }
+        if (_snapshot.Settings.PingMethod is "proxy_get" or "proxy_head")
+        { await ShowMessageAsync("Проверка серверов", "Для массовой проверки узлов выберите TCP или ICMP. GET/HEAD проверяет только активный VPN-туннель."); return; }
+        _bulkProbeRunning = true; _bulkProbeComplete = 0; _bulkProbeTotal = nodes.Count; RenderCurrentPage();
+        try
+        {
+            for (var offset = 0; offset < nodes.Count; offset += 6)
+            {
+                var batch = nodes.Skip(offset).Take(6).ToList();
+                var results = await Task.WhenAll(batch.Select(async node => (Node: node, Result: await ProbeNodeAsync(node, _snapshot.Settings))));
+                foreach (var item in results)
+                {
+                    item.Node.LastLatencyMs = item.Result.Milliseconds;
+                    item.Node.LastProbeStatus = item.Result.Summary;
+                    item.Node.LastProbeAt = DateTimeOffset.UtcNow;
+                    _probeSummaries[item.Node.Id] = item.Result.Summary;
+                }
+                _bulkProbeComplete += batch.Count;
+                if (_bulkProgressBar is not null) _bulkProgressBar.Value = _bulkProbeComplete;
+                if (_bulkProgressLabel is not null) _bulkProgressLabel.Text = $"Проверено {_bulkProbeComplete} из {_bulkProbeTotal}";
+                RenderServerListFromCurrentPageIfVisible();
+            }
+            _snapshot.Settings.ServerSortOrder = "ping";
+            await SaveSnapshotAsync();
+            await ShowMessageAsync("Проверка завершена", $"Проверено серверов: {_bulkProbeComplete}. Список отсортирован по задержке.");
+        }
+        catch (Exception ex) { await ShowMessageAsync("Массовая проверка", ex.Message); }
+        finally { _bulkProbeRunning = false; RenderCurrentPage(); }
+    }
+
+    private void RenderServerListFromCurrentPageIfVisible()
+    {
+        if (_page == "servers") RenderCurrentPage();
+    }
+
+    private async Task RemoveDuplicateProfilesAsync()
+    {
+        var seen = new Dictionary<string, string>(StringComparer.Ordinal);
+        var remap = new Dictionary<string, string>(StringComparer.Ordinal);
+        var kept = new List<NodeProfile>();
+        foreach (var node in _snapshot.Nodes)
+        {
+            var key = node.RawConfig.Trim();
+            if (seen.TryGetValue(key, out var keeperId)) remap[node.Id] = keeperId;
+            else { seen[key] = node.Id; kept.Add(node); }
+        }
+        var removed = _snapshot.Nodes.Count - kept.Count;
+        if (removed == 0) { await ShowMessageAsync("Дубликаты", "Дубликаты конфигураций не найдены."); return; }
+        _snapshot.Nodes = kept;
+        foreach (var sub in _snapshot.Subscriptions)
+            sub.NodeIds = sub.NodeIds.Select(id => remap.GetValueOrDefault(id, id)).Where(id => kept.Any(n => n.Id == id)).Distinct(StringComparer.Ordinal).ToList();
+        if (_snapshot.SelectedNodeId is not null && remap.TryGetValue(_snapshot.SelectedNodeId, out var newId)) _snapshot.SelectedNodeId = newId;
+        foreach (var id in remap.Keys) _probeSummaries.Remove(id);
+        await SaveSnapshotAsync(); RenderCurrentPage();
+        await ShowMessageAsync("Дубликаты удалены", $"Удалено повторных конфигураций: {removed}.");
+    }
+
+    private async Task DeleteFailedProfilesAsync()
+    {
+        var failed = _snapshot.Nodes.Where(n =>
+        {
+            var message = _probeSummaries.GetValueOrDefault(n.Id) ?? n.LastProbeStatus;
+            return !string.IsNullOrWhiteSpace(message) && IsProbeFailure(message);
+        }).ToList();
+        if (failed.Count == 0) { await ShowMessageAsync("Нерабочие серверы", "Нет серверов, помеченных как нерабочие. Сначала выполните массовую проверку."); return; }
+        var confirm = await ChooseAsync("Удалить нерабочие серверы?", [$"Удалить {failed.Count} серверов", "Отмена"]);
+        if (confirm != 0) return;
+        var ids = failed.Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
+        if (_snapshot.SelectedNodeId is not null && ids.Contains(_snapshot.SelectedNodeId) &&
+            (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting))
+            await _engine.DisconnectAsync();
+        _snapshot.Nodes.RemoveAll(n => ids.Contains(n.Id));
+        foreach (var sub in _snapshot.Subscriptions) sub.NodeIds.RemoveAll(id => ids.Contains(id));
+        foreach (var id in ids) _probeSummaries.Remove(id);
+        if (_snapshot.SelectedNodeId is not null && ids.Contains(_snapshot.SelectedNodeId)) _snapshot.SelectedNodeId = _snapshot.Nodes.FirstOrDefault()?.Id;
+        await SaveSnapshotAsync(); RenderCurrentPage();
+        await ShowMessageAsync("Удаление завершено", $"Удалено серверов: {failed.Count}.");
+    }
+
+    private async Task ExportAllProfilesAsync()
+    {
+        if (_snapshot.Nodes.Count == 0) { await ShowMessageAsync("Экспорт серверов", "Список серверов пуст."); return; }
+        var text = string.Join("\n\n", _snapshot.Nodes.Select(n => $"# {n.Name}\n{n.RawConfig.Trim()}"));
+        var clipboard = GetTopLevel(this)?.Clipboard;
+        if (clipboard is null) { await ShowMessageAsync("Экспорт серверов", "Буфер обмена недоступен. Используйте экспорт резервной копии."); return; }
+        await clipboard.SetTextAsync(text);
+        await ShowMessageAsync("Экспорт завершён", $"В буфер обмена скопировано конфигураций: {_snapshot.Nodes.Count}. В тексте могут содержаться ключи и пароли — не публикуйте его.");
+    }
+
+    private async Task ClearProbeResultsAsync()
+    {
+        _probeSummaries.Clear();
+        foreach (var node in _snapshot.Nodes) { node.LastLatencyMs = null; node.LastProbeStatus = null; node.LastProbeAt = null; }
+        await SaveSnapshotAsync(); RenderCurrentPage();
+        await ShowMessageAsync("Проверки очищены", "Результаты ping и статусы доступности удалены.");
+    }
+
+    private async Task RefreshAllSubscriptionsAsync()
+    {
+        if (_bulkProbeRunning || _bulkRefreshRunning) return;
+        var subs = _snapshot.Subscriptions.Where(s => s.Enabled).ToList();
+        if (subs.Count == 0) { await ShowMessageAsync("Подписки", "Нет включённых подписок для обновления."); return; }
+        _bulkRefreshRunning = true; _bulkRefreshComplete = 0; _bulkRefreshTotal = subs.Count;
+        RenderCurrentPage();
+        var success = 0; var failures = new List<string>();
+        try
+        {
+            foreach (var sub in subs)
+            {
+                try
+                {
+                    await RefreshSubscriptionDataAsync(sub);
+                    _subscriptionRetryAfter.Remove(sub.Id);
+                    success++;
+                }
+                catch (Exception ex)
+                {
+                    failures.Add(sub.Name + ": " + ex.Message);
+                    _subscriptionRetryAfter[sub.Id] = DateTimeOffset.UtcNow.AddMinutes(30);
+                }
+                _bulkRefreshComplete++;
+                if (_bulkProgressBar is not null) _bulkProgressBar.Value = _bulkRefreshComplete;
+                if (_bulkProgressLabel is not null) _bulkProgressLabel.Text = $"Обновлено подписок: {_bulkRefreshComplete} из {_bulkRefreshTotal}";
+                if (_page == "servers") RenderCurrentPage();
+            }
+        }
+        finally
+        {
+            _bulkRefreshRunning = false;
+            RenderCurrentPage();
+        }
+        await ShowMessageAsync("Обновление подписок завершено", $"Успешно: {success} из {subs.Count}." + (failures.Count == 0 ? "" : "\n" + string.Join("\n", failures.Take(5))));
+    }
+
+    private async Task DeleteAllProfilesAsync()
+    {
+        if (_snapshot.Nodes.Count == 0 && _snapshot.Subscriptions.Count == 0) return;
+        var confirm = await ChooseAsync("Удалить все серверы и подписки?", ["Удалить всё", "Отмена"]);
+        if (confirm != 0) return;
+        if (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting)
+            await _engine.DisconnectAsync();
+        _snapshot.Nodes.Clear(); _snapshot.Subscriptions.Clear(); _snapshot.SelectedNodeId = null; _probeSummaries.Clear();
+        await SaveSnapshotAsync(); RenderCurrentPage();
+    }
+
+    private async Task LoadTrafficHistoryAsync()
+    {
+        try
+        {
+            _historySnapshot = await _history.LoadAsync();
+            if (_page == "settings" && _settingsSection == "statistics") Dispatcher.UIThread.Post(RenderCurrentPage);
+        }
+        catch (Exception ex) { StartupLog.Write("Не удалось загрузить историю трафика", ex); }
+    }
+
+    private async Task ClearTrafficHistoryAsync()
+    {
+        var confirm = await ChooseAsync("Очистить историю статистики?", ["Очистить", "Отмена"]);
+        if (confirm != 0) return;
+        await _history.ClearAsync();
+        _historySnapshot = new TrafficHistorySnapshot();
+        _pendingHistoryReceiveBytes = 0; _pendingHistorySendBytes = 0;
+        if (_historySessionStartedAt is not null)
+        {
+            var now = DateTimeOffset.UtcNow;
+            _sessionReceivedBytes = 0; _sessionSentBytes = 0;
+            _historySessionStartedAt = now;
+            await _history.StartSessionAsync(_historySessionServer, now);
+            _historySnapshot = await _history.LoadAsync();
+        }
+        RenderCurrentPage();
+    }
+
+    private async Task BeginHistorySessionAsync()
+    {
+        _sessionReceivedBytes = 0; _sessionSentBytes = 0;
+        _lastTrafficReceivedBytes = 0; _lastTrafficSentBytes = 0;
+        _pendingHistoryReceiveBytes = 0; _pendingHistorySendBytes = 0;
+        _lastHistorySampleUtc = DateTimeOffset.UtcNow;
+        _historySessionStartedAt = _engineStatus.ConnectedAt ?? DateTimeOffset.UtcNow;
+        _historySessionServer = SelectedNode()?.Name ?? "Сервер";
+        try { await _history.StartSessionAsync(_historySessionServer, _historySessionStartedAt.Value); _historySnapshot = await _history.LoadAsync(); }
+        catch (Exception ex) { StartupLog.Write("Не удалось начать запись VPN-сеанса", ex); }
+    }
+
+    private async Task EndHistorySessionAsync(string reason)
+    {
+        if (_historySessionStartedAt is null) return;
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (_pendingHistoryReceiveBytes > 0 || _pendingHistorySendBytes > 0)
+            {
+                await _history.AppendSampleAsync(new TrafficHistorySample
+                {
+                    At = now, ReceivedBytes = _pendingHistoryReceiveBytes, SentBytes = _pendingHistorySendBytes
+                });
+                _pendingHistoryReceiveBytes = 0; _pendingHistorySendBytes = 0;
+            }
+            await _history.EndSessionAsync(now, _sessionReceivedBytes,
+                _sessionSentBytes, reason);
+            _historySnapshot = await _history.LoadAsync();
+        }
+        catch (Exception ex) { StartupLog.Write("Не удалось завершить запись VPN-сеанса", ex); }
+        _historySessionStartedAt = null;
+        if (_page == "settings" && _settingsSection == "statistics") RenderCurrentPage();
     }
 
     private async Task ShowNodeActionsAsync(NodeProfile node)
@@ -1743,6 +2543,8 @@ public sealed partial class MainWindow : Window
                 foreach (var item in batchResults)
                 {
                     item.Node.LastLatencyMs = item.Result.Milliseconds;
+                    item.Node.LastProbeStatus = item.Result.Summary;
+                    item.Node.LastProbeAt = DateTimeOffset.UtcNow;
                     _probeSummaries[item.Node.Id] = item.Result.Summary;
                     if (item.Result.Milliseconds is > 0) results.Add((item.Node, item.Result.Milliseconds.Value));
                 }
@@ -1941,7 +2743,16 @@ public sealed partial class MainWindow : Window
 
     private void OnEngineStatusChanged(EngineStatus status)
     {
-        Dispatcher.UIThread.Post(() => { _engineStatus = status; UpdateGlobalStatus(); RenderCurrentPage(); });
+        Dispatcher.UIThread.Post(async () =>
+        {
+            var wasRunning = _engineStatus.State == TunnelState.Running;
+            var isRunning = status.State == TunnelState.Running;
+            _engineStatus = status;
+            if (!wasRunning && isRunning) await BeginHistorySessionAsync();
+            else if (wasRunning && !isRunning) await EndHistorySessionAsync(status.Message);
+            UpdateGlobalStatus();
+            RenderCurrentPage();
+        });
     }
 
     private void OnEngineLogLine(string line) => Dispatcher.UIThread.Post(() => _messageLine.Text = line);
