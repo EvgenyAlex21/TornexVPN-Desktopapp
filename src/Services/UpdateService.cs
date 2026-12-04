@@ -4,6 +4,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
+using TornexVPN.Desktop.Data;
+
 namespace TornexVPN.Desktop.Services;
 
 public sealed record UpdateManifest(string Version, string SetupUrl, string Sha256, string? ReleaseNotes);
@@ -140,4 +142,26 @@ public sealed class UpdateService
         await process.WaitForExitAsync(token).WaitAsync(TimeSpan.FromSeconds(30), token);
         if (process.ExitCode != 0) throw new CryptographicException("Authenticode-подпись установщика не прошла проверку: " + await stderr + await stdout);
     }
+    private static string Required(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var property) || property.ValueKind != JsonValueKind.String)
+            throw new InvalidDataException($"В update manifest отсутствует строковое поле '{propertyName}'.");
+        var value = property.GetString()?.Trim();
+        if (string.IsNullOrWhiteSpace(value))
+            throw new InvalidDataException($"Поле '{propertyName}' в update manifest не может быть пустым.");
+        return value;
+    }
+
+    private static string NormalizeThumbprint(string? thumbprint)
+    {
+        var value = (thumbprint ?? string.Empty).Replace(" ", string.Empty, StringComparison.Ordinal)
+            .Replace("\t", string.Empty, StringComparison.Ordinal)
+            .Replace("\r", string.Empty, StringComparison.Ordinal)
+            .Replace("\n", string.Empty, StringComparison.Ordinal)
+            .Replace(":", string.Empty, StringComparison.Ordinal);
+        if (!Regex.IsMatch(value, "^[A-Fa-f0-9]{40}$"))
+            throw new InvalidOperationException("Thumbprint издателя должен быть SHA-1 отпечатком сертификата из 40 шестнадцатеричных символов.");
+        return value.ToUpperInvariant();
+    }
+
 }

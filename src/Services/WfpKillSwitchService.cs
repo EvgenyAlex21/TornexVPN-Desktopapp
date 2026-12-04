@@ -4,6 +4,8 @@ using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Security;
 
+using TornexVPN.Desktop.Data;
+
 namespace TornexVPN.Desktop.Services;
 
 /// <summary>

@@ -112,8 +112,11 @@ public static class ProfileParser
                 var vnext = settings?["vnext"]?[0] as JsonObject;
                 var server = vnext?["address"]?.ToString() ?? settings?["servers"]?[0]?["address"]?.ToString() ?? string.Empty;
                 var portText = vnext?["port"]?.ToString() ?? settings?["servers"]?[0]?["port"]?.ToString();
-                var name = S(obj, "remarks"); if (name.Length == 0) name = S(obj, "name"); if (name.Length == 0) name = "Xray JSON";
-                return new NodeProfile { Name = name, Protocol = "Xray JSON", Host = server, Port = int.TryParse(portText, out var port) ? port : 0, RawConfig = obj.ToJsonString() };
+                var xrayJsonName = S(obj, "remarks");
+                if (xrayJsonName.Length == 0) xrayJsonName = S(obj, "name");
+                if (xrayJsonName.Length == 0) xrayJsonName = "Xray JSON";
+                var xrayJsonPort = int.TryParse(portText, out var parsedXrayPort) ? parsedXrayPort : 0;
+                return new NodeProfile { Name = xrayJsonName, Protocol = "Xray JSON", Host = server, Port = xrayJsonPort, RawConfig = obj.ToJsonString() };
             }
             var converted = XrayJsonConfigConverter.Convert(obj);
             var convertedOutbound = converted["outbounds"]?.AsArray().OfType<JsonObject>()
