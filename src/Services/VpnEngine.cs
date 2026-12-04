@@ -1,5 +1,8 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using TornexVPN.Desktop.Core;
 using TornexVPN.Desktop.Data;
@@ -10,7 +13,11 @@ namespace TornexVPN.Desktop.Services;
 public sealed class VpnEngine : IDisposable
 {
     private Process? _process;
+    private Process? _xrayProcess;
     private string? _configPath;
+    private string? _xrayConfigPath;
+    public int ControllerPort { get; private set; }
+    public string? ControllerSecret { get; private set; }
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _exitSync = new();
     private readonly HashSet<int> _expectedExitProcessIds = [];
@@ -25,17 +32,42 @@ public sealed class VpnEngine : IDisposable
         try
         {
             if (IsRunning) throw new InvalidOperationException("VPN уже запущен");
-            // Dispose a completed process object before replacing the current session.
             _process?.Dispose();
             _process = null;
             _configPath = null;
+            CleanupXrayProcess();
+            ControllerPort = ReserveLoopbackPort();
+            ControllerSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
             if (!File.Exists(AppPaths.CoreExecutable))
                 throw new FileNotFoundException("sing-box не установлен. Нажмите «Установить ядро».", AppPaths.CoreExecutable);
 
             AppPaths.EnsureDirectories();
             CleanupStaleConfigs();
-            var config = SingBoxConfigBuilder.Build(profile, settings);
+            var effectiveProfile = profile;
+            if (XrayCoreConfigBuilder.RequiresXrayCore(profile))
+            {
+                if (!File.Exists(AppPaths.XrayExecutable))
+                    throw new FileNotFoundException("Этот профиль использует транспорт Xray (например, XHTTP/KCP) или полный Xray JSON. Сначала установите Xray-core кнопкой подключения.", AppPaths.XrayExecutable);
+                var socksPort = ReserveLoopbackPort();
+                var xrayJson = XrayCoreConfigBuilder.Build(profile, socksPort);
+                var xrayPath = Path.Combine(AppPaths.RuntimeDirectory, $"xray-session-{Guid.NewGuid():N}.json");
+                _xrayConfigPath = xrayPath;
+                await File.WriteAllTextAsync(xrayPath, xrayJson, new UTF8Encoding(false), cancellationToken);
+                await StartXrayAsync(xrayPath, socksPort, cancellationToken);
+                effectiveProfile = new NodeProfile
+                {
+                    Id = profile.Id,
+                    Name = profile.Name + " · Xray bridge",
+                    Protocol = "SOCKS5",
+                    Host = "127.0.0.1",
+                    Port = socksPort,
+                    RawConfig = $"socks://127.0.0.1:{socksPort}#Tornex-Xray-bridge"
+                };
+                LogReceived?.Invoke("Xray-core поднят на локальном SOCKS; системный TUN остаётся под управлением sing-box.");
+            }
+
+            var config = SingBoxConfigBuilder.Build(effectiveProfile, settings, ControllerPort, ControllerSecret);
             var configPath = Path.Combine(AppPaths.RuntimeDirectory, $"session-{Guid.NewGuid():N}.json");
             _configPath = configPath;
             await File.WriteAllTextAsync(configPath, config, new UTF8Encoding(false), cancellationToken);
@@ -67,14 +99,8 @@ public sealed class VpnEngine : IDisposable
 
             var process = new Process { StartInfo = startInfo };
             _process = process;
-            process.OutputDataReceived += (_, e) =>
-            {
-                if (!string.IsNullOrWhiteSpace(e.Data)) LogReceived?.Invoke(e.Data);
-            };
-            process.ErrorDataReceived += (_, e) =>
-            {
-                if (!string.IsNullOrWhiteSpace(e.Data)) LogReceived?.Invoke(e.Data);
-            };
+            process.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) LogReceived?.Invoke(e.Data); };
+            process.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) LogReceived?.Invoke(e.Data); };
 
             if (!process.Start()) throw new InvalidOperationException("Не удалось запустить sing-box");
             var processId = process.Id;
@@ -85,10 +111,13 @@ public sealed class VpnEngine : IDisposable
                 bool expected;
                 lock (_exitSync) expected = _expectedExitProcessIds.Remove(processId);
                 if (!expected && ReferenceEquals(_process, process))
+                {
+                    CleanupXrayProcess();
+                    ControllerPort = 0;
+                    ControllerSecret = null;
                     StateChanged?.Invoke(false, $"Ядро завершилось (код {exitCode}).");
+                }
             };
-            // Enabling events after the handler is attached also catches a process that
-            // exits in the small interval between Start() and this assignment.
             process.EnableRaisingEvents = true;
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
@@ -96,7 +125,7 @@ public sealed class VpnEngine : IDisposable
             if (process.HasExited)
                 throw new InvalidOperationException($"sing-box сразу завершился (код {process.ExitCode}). Проверьте журнал.");
 
-            StateChanged?.Invoke(true, "Ядро запущено. Проверка прохождения трафика не выполнена автоматически.");
+            StateChanged?.Invoke(true, "Ядро запущено. Внешний трафик ещё не проверен.");
         }
         catch
         {
@@ -110,9 +139,85 @@ public sealed class VpnEngine : IDisposable
             failed?.Dispose();
             _process = null;
             TryDeleteConfig();
+            CleanupXrayProcess();
+            ControllerPort = 0;
+            ControllerSecret = null;
             throw;
         }
         finally { _gate.Release(); }
+    }
+
+    private async Task StartXrayAsync(string configPath, int socksPort, CancellationToken token)
+    {
+        var info = new ProcessStartInfo
+        {
+            FileName = AppPaths.XrayExecutable,
+            WorkingDirectory = AppPaths.XrayDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        info.ArgumentList.Add("run");
+        info.ArgumentList.Add("-config");
+        info.ArgumentList.Add(configPath);
+        var process = new Process { StartInfo = info, EnableRaisingEvents = true };
+        process.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) LogReceived?.Invoke("[Xray] " + e.Data); };
+        process.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) LogReceived?.Invoke("[Xray] " + e.Data); };
+        if (!process.Start()) throw new InvalidOperationException("Не удалось запустить Xray-core.");
+        _xrayProcess = process;
+        process.Exited += (_, _) =>
+        {
+            if (ReferenceEquals(_xrayProcess, process))
+                _ = HandleUnexpectedXrayExitAsync(process);
+        };
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(12);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            token.ThrowIfCancellationRequested();
+            if (process.HasExited) throw new InvalidOperationException($"Xray-core завершился при запуске (код {process.ExitCode}). Проверьте журнал.");
+            try
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, socksPort, token);
+                return;
+            }
+            catch (SocketException) { }
+            await Task.Delay(150, token);
+        }
+        throw new TimeoutException("Xray-core не открыл локальный SOCKS-порт за 12 секунд.");
+    }
+
+    private async Task HandleUnexpectedXrayExitAsync(Process process)
+    {
+        var exitCode = SafeExitCode(process);
+        LogReceived?.Invoke($"[Xray] sidecar аварийно завершился (код {exitCode}); закрываем системный туннель, чтобы приложение не осталось в частично работающем состоянии.");
+        try { await StopAsync(); }
+        catch (Exception ex) { LogReceived?.Invoke("Не удалось штатно закрыть туннель после сбоя Xray: " + ex.Message); }
+    }
+
+    private static int ReserveLoopbackPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    private void CleanupXrayProcess()
+    {
+        var process = _xrayProcess;
+        _xrayProcess = null;
+        if (process is not null)
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+            try { process.Dispose(); } catch { }
+        }
+        DeleteConfigFile(_xrayConfigPath);
+        _xrayConfigPath = null;
     }
 
     public async Task StopAsync()
@@ -126,6 +231,10 @@ public sealed class VpnEngine : IDisposable
             {
                 DeleteConfigFile(configPath);
                 _configPath = null;
+                CleanupXrayProcess();
+                ControllerPort = 0;
+                ControllerSecret = null;
+                StateChanged?.Invoke(false, "Отключено");
                 return;
             }
 
@@ -167,6 +276,9 @@ public sealed class VpnEngine : IDisposable
             if (string.Equals(_configPath, configPath, StringComparison.OrdinalIgnoreCase)) _configPath = null;
             DeleteConfigFile(configPath);
             process.Dispose();
+            CleanupXrayProcess();
+            ControllerPort = 0;
+            ControllerSecret = null;
             StateChanged?.Invoke(false, "Отключено");
         }
         finally { _gate.Release(); }
@@ -257,6 +369,9 @@ public sealed class VpnEngine : IDisposable
         }
         _process?.Dispose();
         _process = null;
+        CleanupXrayProcess();
+        ControllerPort = 0;
+        ControllerSecret = null;
         _gate.Dispose();
         TryDeleteConfig();
     }

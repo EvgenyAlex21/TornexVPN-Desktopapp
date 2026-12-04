@@ -1,0 +1,60 @@
+<Window x:Class="TornexVPN.Desktop.Dialogs.RemoteRuleSetsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Удалённые Rule Sets — Tornex VPN" Width="1000" Height="690" MinWidth="820" MinHeight="580"
+        WindowStartupLocation="CenterOwner" Background="#0A1020" Foreground="#F3F6FC">
+  <Grid Margin="20">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="12"/><RowDefinition Height="*"/><RowDefinition Height="12"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <StackPanel>
+      <TextBlock Text="Удалённые Rule Sets" FontSize="24" FontWeight="SemiBold" />
+      <TextBlock Text="Добавляйте HTTPS-источники sing-box (.srs или source JSON). Файлы сохраняются локально; при изменении набора перезапустите VPN-туннель." Foreground="#A7B6CC" TextWrapping="Wrap" Margin="0,6,0,0" />
+      <Border Background="#111A2D" BorderBrush="#263650" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,12,0,0">
+        <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="1.2*"/><ColumnDefinition Width="2.5*"/><ColumnDefinition Width="1.1*"/><ColumnDefinition Width="1.1*"/></Grid.ColumnDefinitions>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <TextBlock Text="НАЗВАНИЕ" Foreground="#A7B6CC" FontSize="10" Grid.Row="0" />
+          <TextBlock Text="TAG" Foreground="#A7B6CC" FontSize="10" Grid.Column="1" />
+          <TextBlock Text="HTTPS URL" Foreground="#A7B6CC" FontSize="10" Grid.Column="2" />
+          <TextBlock Text="ФОРМАТ" Foreground="#A7B6CC" FontSize="10" Grid.Column="3" />
+          <TextBlock Text="ДЕЙСТВИЕ" Foreground="#A7B6CC" FontSize="10" Grid.Column="4" />
+          <TextBox x:Name="NameBox" Grid.Row="1" Margin="0,5,7,0" />
+          <TextBox x:Name="TagBox" Grid.Row="1" Grid.Column="1" Margin="0,5,7,0" />
+          <TextBox x:Name="UrlBox" Grid.Row="1" Grid.Column="2" Margin="0,5,7,0" />
+          <ComboBox x:Name="FormatBox" Grid.Row="1" Grid.Column="3" Margin="0,5,7,0">
+            <ComboBoxItem Content="Binary .srs" Tag="binary" IsSelected="True" />
+            <ComboBoxItem Content="Source JSON" Tag="source" />
+          </ComboBox>
+          <ComboBox x:Name="OutboundBox" Grid.Row="1" Grid.Column="4" Margin="0,5,0,0">
+            <ComboBoxItem Content="Через VPN" Tag="proxy" IsSelected="True" />
+            <ComboBoxItem Content="Напрямую" Tag="direct" />
+            <ComboBoxItem Content="Блокировать" Tag="block" />
+          </ComboBox>
+          <StackPanel Grid.Row="2" Grid.ColumnSpan="5" Orientation="Horizontal" Margin="0,10,0,0">
+            <Button Content="Добавить источник" Click="Add_Click" Background="#42DCCB" Foreground="#07131F" Padding="12,7" />
+            <Button Content="Удалить выбранный" Click="Remove_Click" Margin="8,0,0,0" Padding="12,7" />
+            <Button Content="Обновить выбранный" Click="UpdateSelected_Click" Margin="8,0,0,0" Padding="12,7" />
+            <Button Content="Обновить все" Click="UpdateAll_Click" Margin="8,0,0,0" Padding="12,7" />
+          </StackPanel>
+        </Grid>
+      </Border>
+    </StackPanel>
+    <DataGrid x:Name="RuleSetsGrid" Grid.Row="2" ItemsSource="{Binding RuleSets}" AutoGenerateColumns="False" CanUserAddRows="False" SelectionMode="Single" HeadersVisibility="Column" Background="#111A2D" Foreground="#F3F6FC" RowBackground="#111A2D" AlternatingRowBackground="#172238" BorderBrush="#263650">
+      <DataGrid.Columns>
+        <DataGridCheckBoxColumn Header="ВКЛ." Binding="{Binding Enabled, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="55" />
+        <DataGridTextColumn Header="НАЗВАНИЕ" Binding="{Binding Name}" Width="1.5*" IsReadOnly="True" />
+        <DataGridTextColumn Header="TAG" Binding="{Binding Tag}" Width="1.2*" IsReadOnly="True" />
+        <DataGridTextColumn Header="ФОРМАТ" Binding="{Binding Format}" Width="90" IsReadOnly="True" />
+        <DataGridTextColumn Header="ДЕЙСТВИЕ" Binding="{Binding Outbound}" Width="100" IsReadOnly="True" />
+        <DataGridTextColumn Header="ОБНОВЛЁН" Binding="{Binding UpdatedDisplay}" Width="145" IsReadOnly="True" />
+        <DataGridTextColumn Header="SHA-256" Binding="{Binding LastSha256}" Width="2*" IsReadOnly="True" />
+      </DataGrid.Columns>
+    </DataGrid>
+    <Grid Grid.Row="4">
+      <TextBlock x:Name="StatusText" Text="Файлы rule-set включаются в sing-box при следующем запуске туннеля." Foreground="#A7B6CC" VerticalAlignment="Center" TextWrapping="Wrap" />
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button Content="Отмена" Click="Cancel_Click" Margin="0,0,8,0" Padding="14,8" />
+        <Button Content="Сохранить" Click="Save_Click" Background="#42DCCB" Foreground="#07131F" Padding="14,8" />
+      </StackPanel>
+    </Grid>
+  </Grid>
+</Window>

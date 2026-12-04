@@ -12,6 +12,7 @@ public sealed class NodeProfile : INotifyPropertyChanged
     private string? _subscriptionId;
     private int? _lastTcpLatencyMs;
     private int? _lastDnsLatencyMs;
+    private int? _lastVpnRttMs;
     private string? _lastTcpProbeError;
     private string _endpointProbeDisplay = "—";
     private string _lastProbeDetails = "Проверка ещё не выполнялась.";
@@ -26,6 +27,8 @@ public sealed class NodeProfile : INotifyPropertyChanged
     [JsonIgnore] public string FavoriteDisplay => Favorite ? "Да" : "Нет";
     [JsonIgnore] public int? LastTcpLatencyMs { get => _lastTcpLatencyMs; private set { _lastTcpLatencyMs = value; OnPropertyChanged(); OnPropertyChanged(nameof(TcpLatencyDisplay)); } }
     [JsonIgnore] public int? LastDnsLatencyMs { get => _lastDnsLatencyMs; private set { _lastDnsLatencyMs = value; OnPropertyChanged(); } }
+    [JsonIgnore] public int? LastVpnRttMs { get => _lastVpnRttMs; private set { _lastVpnRttMs = value; OnPropertyChanged(); OnPropertyChanged(nameof(VpnRttDisplay)); } }
+    [JsonIgnore] public string VpnRttDisplay => LastVpnRttMs.HasValue ? $"{LastVpnRttMs.Value} ms" : "—";
     [JsonIgnore] public string? LastTcpProbeError { get => _lastTcpProbeError; private set { _lastTcpProbeError = value; OnPropertyChanged(); OnPropertyChanged(nameof(TcpLatencyDisplay)); OnPropertyChanged(nameof(EndpointProbeDisplay)); } }
     [JsonIgnore] public string TcpLatencyDisplay => _endpointProbeDisplay;
     [JsonIgnore] public string EndpointProbeDisplay { get => _endpointProbeDisplay; private set { _endpointProbeDisplay = value; OnPropertyChanged(); OnPropertyChanged(nameof(TcpLatencyDisplay)); } }
@@ -49,6 +52,8 @@ public sealed class NodeProfile : INotifyPropertyChanged
         EndpointProbeDisplay = $"DNS {dnsMilliseconds} ms · UDP";
         LastProbeDetails = $"Адрес: {address}\nDNS: {dnsMilliseconds} ms\nUDP-порт не проверялся: обычное TCP-подключение не подходит для Hysteria2, TUIC и WireGuard.";
     }
+
+    public void SetVpnRttResult(int? milliseconds) { LastVpnRttMs = milliseconds is >= 0 ? milliseconds : null; }
 
     public void SetTcpProbeFailure(string message)
     {
@@ -119,6 +124,31 @@ public sealed class TrafficRouteRule
     public string Outbound { get; set; } = "proxy";
 }
 
+public sealed class RemoteRuleSetProfile
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "Remote rule set";
+    public string Tag { get; set; } = "remote-rules";
+    public string Url { get; set; } = string.Empty;
+    public string Format { get; set; } = "binary"; // binary (.srs) or source JSON
+    public string Outbound { get; set; } = "proxy"; // proxy, direct, block
+    public bool Enabled { get; set; } = true;
+    public int UpdateIntervalHours { get; set; } = 24;
+    public DateTimeOffset? LastUpdatedAt { get; set; }
+    public string? LastSha256 { get; set; }
+    [JsonIgnore] public string FilePath
+    {
+        get
+        {
+            if (!Guid.TryParseExact(Id, "N", out var safeId))
+                throw new InvalidDataException("Идентификатор удалённого Rule Set должен быть GUID; небезопасный путь отклонён.");
+            var extension = Format == "source" ? ".json" : ".srs";
+            return Path.Combine(AppPaths.RuleSetsDirectory, safeId.ToString("N") + extension);
+        }
+    }
+    [JsonIgnore] public string UpdatedDisplay => LastUpdatedAt?.ToLocalTime().ToString("dd.MM.yyyy HH:mm") ?? "Не загружен";
+}
+
 public sealed class AppSettings
 {
     public string DnsProvider { get; set; } = "Cloudflare";
@@ -129,6 +159,10 @@ public sealed class AppSettings
     public List<string> ProxyDomains { get; set; } = [];
     public List<string> BlockedDomains { get; set; } = [];
     public List<TrafficRouteRule> RouteRules { get; set; } = [];
+    public List<RemoteRuleSetProfile> RemoteRuleSets { get; set; } = [];
+    public bool KillSwitchEnabled { get; set; }
+    public string UpdateManifestUrl { get; set; } = string.Empty;
+    public string UpdatePublisherThumbprint { get; set; } = string.Empty;
     public int Mtu { get; set; } = 1400;
     public string TunIPv4 { get; set; } = "172.19.0.1/30";
     public string TunIPv6 { get; set; } = "fdfe:dcba:9876::1/126";
@@ -157,6 +191,10 @@ public static class AppPaths
     public static string CoreDirectory => Path.Combine(Root, "core");
     public static string CoreExecutable => Path.Combine(CoreDirectory, "sing-box.exe");
     public static string RuntimeDirectory => Path.Combine(Root, "runtime");
+    public static string RuleSetsDirectory => Path.Combine(Root, "rule-sets");
+    public static string XrayDirectory => Path.Combine(Root, "xray");
+    public static string XrayExecutable => Path.Combine(XrayDirectory, "xray.exe");
+    public static string CacheFile => Path.Combine(Root, "cache.db");
     public static string VaultFile => Path.Combine(Root, "vault.dat");
     public static string ProxyBackupFile => Path.Combine(Root, "proxy-state.dat");
     public static void EnsureDirectories()
@@ -164,7 +202,24 @@ public static class AppPaths
         Directory.CreateDirectory(Root);
         Directory.CreateDirectory(CoreDirectory);
         Directory.CreateDirectory(RuntimeDirectory);
+        Directory.CreateDirectory(RuleSetsDirectory);
+        Directory.CreateDirectory(XrayDirectory);
     }
 }
 
 public sealed record ChecklistItem(string Title, string Description);
+public sealed record TrafficStats(long UploadBytesPerSecond, long DownloadBytesPerSecond, long TotalUploadedBytes, long TotalDownloadedBytes)
+{
+    public static TrafficStats Empty { get; } = new(0, 0, 0, 0);
+    public string UploadRateDisplay => Format(UploadBytesPerSecond) + "/s";
+    public string DownloadRateDisplay => Format(DownloadBytesPerSecond) + "/s";
+    public string TotalDisplay => $"↑ {Format(TotalUploadedBytes)}   ↓ {Format(TotalDownloadedBytes)}";
+    private static string Format(long bytes)
+    {
+        double value = Math.Max(0, bytes);
+        string[] units = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+        int unit = 0;
+        while (value >= 1024 && unit < units.Length - 1) { value /= 1024; unit++; }
+        return $"{value:0.##} {units[unit]}";
+    }
+}

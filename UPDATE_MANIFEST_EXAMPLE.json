@@ -1,0 +1,6 @@
+{
+  "version": "2.0.0",
+  "setupUrl": "https://downloads.example.com/TornexVPN-Setup-2.0.0.exe",
+  "sha256": "REPLACE_WITH_64_HEX_SHA256_AFTER_SIGNING",
+  "releaseNotes": "Tornex VPN 2.0.0"
+}
