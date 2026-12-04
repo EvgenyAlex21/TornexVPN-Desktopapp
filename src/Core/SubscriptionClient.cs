@@ -23,47 +23,21 @@ public sealed class SubscriptionClient
         AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
     });
 
-    public async Task<SubscriptionFetchResult> FetchAsync(
-        string sourceUrl,
-        int timeoutSeconds = 15,
-        CancellationToken cancellationToken = default,
-        string? userAgent = null,
-        string? cookie = null,
-        bool allowInsecureTls = false)
+    public async Task<SubscriptionFetchResult> FetchAsync(string sourceUrl, int timeoutSeconds = 15, CancellationToken cancellationToken = default)
     {
         if (!Uri.TryCreate(sourceUrl.Trim(), UriKind.Absolute, out var current) ||
             current.Scheme != Uri.UriSchemeHttps || string.IsNullOrWhiteSpace(current.Host) ||
             !string.IsNullOrEmpty(current.UserInfo))
             throw new FormatException("Подписка должна использовать HTTPS и не содержать логин или пароль в URL.");
 
-        HttpClient? insecureClient = null;
-        var client = _client;
-        if (allowInsecureTls)
-        {
-            var insecureHandler = new HttpClientHandler
-            {
-                AllowAutoRedirect = false,
-                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
-                ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
-            };
-            insecureClient = new HttpClient(insecureHandler);
-            client = insecureClient;
-        }
-        var safeUserAgent = string.IsNullOrWhiteSpace(userAgent) ? "TornexVPN/1.1.1 Windows" : userAgent.Replace("\r", " ").Replace("\n", " ").Trim();
-        if (safeUserAgent.Length > 256) safeUserAgent = safeUserAgent[..256];
-        var originalHost = current.Host;
-        try
-        {
         for (var redirect = 0; redirect <= MaxRedirects; redirect++)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 5, 60)));
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
-            request.Headers.UserAgent.ParseAdd(safeUserAgent);
+            request.Headers.UserAgent.ParseAdd("TornexVPN/1.1.1 Windows");
             request.Headers.Accept.ParseAdd("text/plain, application/json, */*");
-            if (!string.IsNullOrWhiteSpace(cookie) && current.Host.Equals(originalHost, StringComparison.OrdinalIgnoreCase))
-                request.Headers.TryAddWithoutValidation("Cookie", cookie.Replace("\r", "").Replace("\n", "").Replace(";", "").Trim());
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if ((int)response.StatusCode is >= 300 and < 400)
             {
                 if (redirect == MaxRedirects || response.Headers.Location is null)
@@ -97,8 +71,6 @@ public sealed class SubscriptionClient
         }
 
         throw new HttpRequestException("Не удалось загрузить подписку.");
-        }
-        finally { insecureClient?.Dispose(); }
     }
 
     private static string? ReadHeader(HttpResponseMessage response, string name)

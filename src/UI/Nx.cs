@@ -157,11 +157,6 @@ internal static class Nx
     // ── Интерактивность (курсор «рука» + hover) ────────────────────────────────────────────
     private static void MakeClickable(Border target, Action onClick, Func<bool>? enabled = null)
     {
-        // A Border is not a ButtonBase: relying on InitialPressMouseButton in PointerReleased
-        // loses clicks on some Windows/Avalonia pointer paths. Capture the pointer on press and
-        // pair the release with that press; this also makes touch/pen input deterministic.
-        var armed = false;
-        target.Focusable = true;
         target.Cursor = new Cursor(StandardCursorType.Hand);
         target.Background ??= Brushes.Transparent;
         target.PointerEntered += (_, _) =>
@@ -169,52 +164,19 @@ internal static class Nx
             if (enabled != null && !enabled()) return;
             target.Opacity = 0.92;
         };
-        target.PointerExited += (_, _) => { if (!armed) target.Opacity = 1; };
+        target.PointerExited += (_, _) => target.Opacity = 1;
         target.PointerPressed += (_, e) =>
         {
             if (enabled != null && !enabled()) return;
-            if (!e.GetCurrentPoint(target).Properties.IsLeftButtonPressed) return;
-            armed = true;
-            e.Pointer.Capture(target);
-            target.Opacity = 0.8;
-            e.Handled = true;
+            if (e.GetCurrentPoint(target).Properties.IsLeftButtonPressed) target.Opacity = 0.8;
         };
         target.PointerReleased += (_, e) =>
         {
-            var shouldClick = armed && new Rect(target.Bounds.Size).Contains(e.GetPosition(target));
-            armed = false;
-            e.Pointer.Capture(null);
             target.Opacity = 1;
-            if (shouldClick && (enabled == null || enabled())) onClick();
-            if (shouldClick) e.Handled = true;
+            if (enabled != null && !enabled()) return;
+            var p = e.GetPosition(target);
+            if (e.InitialPressMouseButton == MouseButton.Left && new Rect(target.Bounds.Size).Contains(p)) onClick();
         };
-        target.KeyDown += (_, e) =>
-        {
-            if ((e.Key == Key.Enter || e.Key == Key.Space) && (enabled == null || enabled()))
-            {
-                onClick();
-                e.Handled = true;
-            }
-        };
-    }
-
-    private static Button NavButton(Control content, Action onClick)
-    {
-        var button = new Button
-        {
-            Content = content,
-            Background = Brushes.Transparent,
-            BorderBrush = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
-            Padding = new Thickness(0),
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            VerticalContentAlignment = VerticalAlignment.Stretch,
-            Cursor = new Cursor(StandardCursorType.Hand),
-            Focusable = true
-        };
-        button.Click += (_, _) => onClick();
-        return button;
     }
 
     // ── NxCard ─────────────────────────────────────────────────────────────────────────────
@@ -461,8 +423,8 @@ internal static class Nx
                 Padding = new Thickness(2, 9),
                 Child = content
             };
-            // Use Button.Click for navigation instead of a hand-wired Border PointerReleased.
-            column.Children.Add(NavButton(cell, () => onSelect(index)));
+            MakeClickable(cell, () => onSelect(index));
+            column.Children.Add(cell);
         }
         return new Border
         {
@@ -509,9 +471,9 @@ internal static class Nx
                 Padding = new Thickness(2, 8),
                 Child = content
             };
-            var navButton = NavButton(cell, () => onSelect(index));
-            Grid.SetColumn(navButton, i);
-            grid.Children.Add(navButton);
+            MakeClickable(cell, () => onSelect(index));
+            Grid.SetColumn(cell, i);
+            grid.Children.Add(cell);
         }
         return new Border
         {
@@ -606,7 +568,6 @@ internal sealed class Spinner : Control
 internal sealed class NxSwitch : Control
 {
     private bool _checked;
-    private bool _pointerArmed;
     private readonly bool _enabled;
     public event Action<bool>? Changed;
 
@@ -619,36 +580,13 @@ internal sealed class NxSwitch : Control
         Focusable = enabled;
     }
 
-    protected override void OnPointerPressed(PointerPressedEventArgs e)
-    {
-        base.OnPointerPressed(e);
-        if (!_enabled || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
-        _pointerArmed = true;
-        e.Pointer.Capture(this);
-        e.Handled = true;
-    }
-
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         base.OnPointerReleased(e);
-        var activate = _pointerArmed && new Rect(Bounds.Size).Contains(e.GetPosition(this));
-        _pointerArmed = false;
-        e.Pointer.Capture(null);
-        if (!_enabled || !activate) return;
+        if (!_enabled || e.InitialPressMouseButton != MouseButton.Left) return;
         _checked = !_checked;
         InvalidateVisual();
         Changed?.Invoke(_checked);
-        e.Handled = true;
-    }
-
-    protected override void OnKeyDown(KeyEventArgs e)
-    {
-        base.OnKeyDown(e);
-        if (!_enabled || (e.Key != Key.Enter && e.Key != Key.Space)) return;
-        _checked = !_checked;
-        InvalidateVisual();
-        Changed?.Invoke(_checked);
-        e.Handled = true;
     }
 
     public override void Render(DrawingContext context)

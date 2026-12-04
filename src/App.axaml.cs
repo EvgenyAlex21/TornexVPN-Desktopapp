@@ -20,16 +20,6 @@ public sealed partial class App : Application
 
     public override void OnFrameworkInitializationCompleted()
     {
-        // Последний рубеж диагностики UI-исключений: вместо бесшумного выхода
-        // записываем полный стек в %LOCALAPPDATA%\TornexVPN\startup.log.
-        Dispatcher.UIThread.UnhandledException += (_, e) =>
-        {
-            StartupLog.Write("Необработанное исключение UI-потока Avalonia.", e.Exception);
-            // Необработанные ошибки построения экранов и обработчиков ввода
-            // логируются; локальная навигация сама показывает экран ошибки.
-            e.Handled = true;
-        };
-
         StartupLog.Write($"OnFrameworkInitializationCompleted: вход. ApplicationLifetime={ApplicationLifetime?.GetType().FullName ?? "<null>"}.");
         try
         {

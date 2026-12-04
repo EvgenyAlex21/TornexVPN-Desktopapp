@@ -1,4 +1,4 @@
-using System.Text.Json.Serialization;
+﻿using System.Text.Json.Serialization;
 using System.Text.Json.Nodes;
 
 namespace TornexVPN.Desktop.Core;
@@ -89,7 +89,12 @@ public sealed class AppSettings
     public bool AutoRefreshSubscriptions { get; set; }
     public bool AutoPingServers { get; set; }
     public string ServerSortOrder { get; set; } = "default";
+    public string ServerProtocolFilter { get; set; } = "all";
     public string ServerPingFilter { get; set; } = "all";
+    // UI preferences mirrored from Android SharedPreferences (store section/list expansion).
+    public bool StorePaidSection { get; set; }
+    public List<string> ExpandedStoreProfiles { get; set; } = [];
+    public List<string> CollapsedStoreProfiles { get; set; } = [];
     public string LatencyTestUrl { get; set; } = "https://www.gstatic.com/generate_204";
     public bool AutoRefreshOnLaunch { get; set; }
     public int SubscriptionRefreshIntervalMinutes { get; set; } = 1440;

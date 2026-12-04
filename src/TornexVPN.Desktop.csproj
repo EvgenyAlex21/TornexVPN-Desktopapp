@@ -8,7 +8,6 @@
     <AssemblyName>TornexVPN</AssemblyName>
     <RootNamespace>TornexVPN.Desktop</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationIcon>Assets\tornex.ico</ApplicationIcon>
     <Version>1.1.1</Version>
     <AssemblyVersion>1.1.1.0</AssemblyVersion>
     <FileVersion>1.1.1.0</FileVersion>
@@ -27,13 +26,12 @@
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.6" />
     <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.6" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
-    <PackageReference Include="ZXing.Net" Version="0.16.11" />
+    <PackageReference Include="ZXing.Net" Version="0.16.10" />
   </ItemGroup>
 
   <ItemGroup>
     <None Update="tools\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="runtime\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Assets\tornex_logo.webp" CopyToOutputDirectory="PreserveNewest" />
-    <None Update="Assets\tornex.ico" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

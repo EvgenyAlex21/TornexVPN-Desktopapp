@@ -300,18 +300,11 @@ public sealed class SecureProfileStore
         return key;
     }
 
-    private static byte[] ProtectKey(byte[] key)
-    {
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("Защищённое хранилище Tornex использует Windows DPAPI.");
-        return ProtectedData.Protect(
-            key, "TornexVPN/Windows/DPAPI/v1"u8.ToArray(), DataProtectionScope.CurrentUser);
-    }
+    private static byte[] ProtectKey(byte[] key) => ProtectedData.Protect(
+        key, "TornexVPN/Windows/DPAPI/v1"u8.ToArray(), DataProtectionScope.CurrentUser);
 
     private static byte[] UnprotectKey(byte[] protectedKey)
     {
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("Защищённое хранилище Tornex использует Windows DPAPI.");
         var key = ProtectedData.Unprotect(protectedKey, "TornexVPN/Windows/DPAPI/v1"u8.ToArray(), DataProtectionScope.CurrentUser);
         if (key.Length != 32)
             throw new CryptographicException("Некорректная длина ключа защищённого хранилища.");
