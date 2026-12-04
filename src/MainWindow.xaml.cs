@@ -1,4 +1,4 @@
-using Microsoft.Win32;
+﻿using Microsoft.Win32;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -387,7 +387,7 @@ public partial class MainWindow : Window
             AppendLog($"TCP endpoint {node.Endpoint}: {ex.Message}");
             FooterStatus.Text = "TCP endpoint не прошёл проверку.";
         }
-        finally { if (sender is System.Windows.Controls.Button button) button.IsEnabled = true; }
+        finally { if (sender is System.Windows.Controls.Button restoreButton) restoreButton.IsEnabled = true; }
     }
 
     private void RenameNode_Click(object sender, RoutedEventArgs e)
