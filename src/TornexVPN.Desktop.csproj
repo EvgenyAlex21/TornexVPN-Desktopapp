@@ -14,8 +14,11 @@
     <Description>Tornex VPN — Windows desktop client</Description>
     <Company>Tornex</Company>
     <Product>Tornex VPN</Product>
-    <AvaloniaResource Include="Assets\**" />
   </PropertyGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="Assets\**" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="12.1.6" />
