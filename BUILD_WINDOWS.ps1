@@ -8,9 +8,20 @@ if (-not $sdk) {
 }
 
 if (Test-Path $publish) { Remove-Item $publish -Recurse -Force }
+New-Item -ItemType Directory -Path $publish -Force | Out-Null
+
 dotnet publish $project -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
     -p:EnableCompressionInSingleFile=true -o $publish
 
-Write-Host "Готово: $publish\TornexVPN.exe" -ForegroundColor Green
+if ($LASTEXITCODE -ne 0) {
+    throw "Сборка не удалась: dotnet publish завершился с кодом $LASTEXITCODE. Исправьте ошибки выше и повторите запуск."
+}
+
+$exe = Join-Path $publish 'TornexVPN.exe'
+if (-not (Test-Path $exe)) {
+    throw "Сборка завершилась без ошибки, но файл приложения не найден: $exe"
+}
+
+Write-Host "Готово: $exe" -ForegroundColor Green
 Write-Host 'Первый запуск запросит права администратора и предложит установить sing-box.'

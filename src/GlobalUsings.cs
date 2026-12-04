@@ -1,9 +1,3 @@
-﻿// Explicit default .NET namespaces; kept controlled because the app combines WPF and WinForms tray APIs.
-global using System;
-global using System.Collections.Generic;
+// Keep framework namespaces explicit for the WPF desktop project.
+// The WPF implicit-using set does not include System.IO.
 global using System.IO;
-global using System.Linq;
-global using System.Net.Http;
-global using System.Text;
-global using System.Threading;
-global using System.Threading.Tasks;
