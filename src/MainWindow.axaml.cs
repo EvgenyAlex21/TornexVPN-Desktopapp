@@ -44,7 +44,9 @@ public sealed partial class MainWindow : Window
 
     public MainWindow(SecureProfileStore store, SingBoxEngine engine, AppSnapshot snapshot, string? startupError = null)
     {
+        StartupLog.Write("MainWindow: вход в конструктор.");
         InitializeComponent();
+        StartupLog.Write("MainWindow: InitializeComponent завершён.");
         _store = store;
         _engine = engine;
         _snapshot = snapshot;
@@ -52,12 +54,36 @@ public sealed partial class MainWindow : Window
         _engineStatus = engine.Status;
         Title = "Tornex VPN";
         BuildShell();
+        StartupLog.Write("MainWindow: BuildShell завершён.");
         _engine.StatusChanged += OnEngineStatusChanged;
         _engine.LogLine += OnEngineLogLine;
-        Loaded += async (_, _) => await RefreshSubscriptionsOnLaunchAsync();
         if (_startupError is not null)
             _messageLine.Text = "Хранилище не открыто: " + _startupError;
     }
+
+    public void SetStartupLoading()
+    {
+        _messageLine.Text = "Загрузка защищённого хранилища…";
+        RenderCurrentPage();
+    }
+
+    /// <summary>Called after App has loaded the encrypted profile vault.</summary>
+    public void CompleteStartupLoad()
+    {
+        _startupError = null;
+        _messageLine.Text = "Локальное хранилище загружено.";
+        RenderCurrentPage();
+    }
+
+    /// <summary>Keep the window visible and show a useful message if startup loading fails.</summary>
+    public void SetStartupError(string error)
+    {
+        _startupError = error;
+        _messageLine.Text = "Хранилище не открыто: " + error;
+        RenderCurrentPage();
+    }
+
+    public Task RefreshSubscriptionsAfterStartupAsync() => RefreshSubscriptionsOnLaunchAsync();
 
     private void BuildShell()
     {
