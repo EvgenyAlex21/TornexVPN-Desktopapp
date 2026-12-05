@@ -1212,7 +1212,7 @@ public sealed partial class MainWindow : Window
 
     private static readonly HashSet<string> UdpOnlyProbeProtocols = new(StringComparer.OrdinalIgnoreCase)
     {
-        "HYSTERIA2", "HY2", "TUIC", "WIREGUARD"
+        "HYSTERIA", "HYSTERIA2", "HY2", "TUIC", "WIREGUARD"
     };
 
     private async Task<(long? Milliseconds, string Summary)> ProbeNodeAsync(NodeProfile node, AppSettings settings)
@@ -4767,6 +4767,78 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task<(long Milliseconds, bool TcpReachable, string Summary)> ProbeAutoSelectEndpointAsync(
+        NodeProfile node,
+        AppSettings settings)
+    {
+        if (string.IsNullOrWhiteSpace(node.Host))
+            throw new InvalidOperationException("У профиля нет отдельного адреса endpoint для прямой проверки.");
+        if (node.Port is < 1 or > 65535)
+            throw new InvalidOperationException("У профиля некорректный порт endpoint.");
+
+        var udpOnly = UdpOnlyProbeProtocols.Contains(
+            node.Protocol.Replace("-", string.Empty, StringComparison.Ordinal));
+
+        using var dnsTimeout = new CancellationTokenSource(
+            TimeSpan.FromMilliseconds(AutoSelectTcpTimeoutMilliseconds));
+        var dnsWatch = Stopwatch.StartNew();
+        await using var temporaryWfpPermit = _engine.KillSwitchIsActive
+            ? await _engine.AllowTemporaryProbeEndpointsAsync(node, settings, dnsTimeout.Token)
+            : null;
+
+        IPAddress[] addresses;
+        try
+        {
+            addresses = IPAddress.TryParse(node.Host, out var literal)
+                ? [literal]
+                : await Dns.GetHostAddressesAsync(node.Host, dnsTimeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new TimeoutException($"DNS-разрешение endpoint превысило {AutoSelectTcpTimeoutMilliseconds} мс.");
+        }
+        dnsWatch.Stop();
+
+        var address = addresses
+            .OrderByDescending(item => item.AddressFamily == AddressFamily.InterNetwork)
+            .FirstOrDefault();
+        if (address is null)
+            throw new InvalidOperationException("DNS не вернул IP-адрес endpoint.");
+
+        var dnsMilliseconds = Math.Max(1, dnsWatch.ElapsedMilliseconds);
+        if (udpOnly)
+        {
+            return (
+                dnsMilliseconds,
+                false,
+                $"DNS {dnsMilliseconds} мс · UDP-профиль: TCP-проверка неприменима; работоспособность проверит VPN + HTTPS.");
+        }
+
+        using var tcpTimeout = new CancellationTokenSource(
+            TimeSpan.FromMilliseconds(AutoSelectTcpTimeoutMilliseconds));
+        using var client = new TcpClient(address.AddressFamily);
+        var tcpWatch = Stopwatch.StartNew();
+        try
+        {
+            await client.ConnectAsync(address, node.Port, tcpTimeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new TimeoutException($"TCP-подключение к endpoint не установлено за {AutoSelectTcpTimeoutMilliseconds} мс.");
+        }
+        tcpWatch.Stop();
+
+        var tcpMilliseconds = Math.Max(1, tcpWatch.ElapsedMilliseconds);
+        return (
+            tcpMilliseconds,
+            true,
+            $"TCP connect {tcpMilliseconds} мс · DNS {dnsMilliseconds} мс · {address}");
+    }
+
+    private const int AutoSelectProbeParallelism = 8;
+    private const int AutoSelectTcpTimeoutMilliseconds = 1_200;
+    private const int AutoSelectHttpsCandidateLimit = 8;
+
     private async Task AutoSelectServerAsync()
     {
         if (_autoSelectRunning || _probeRunning || _bulkProbeRunning || _busy) return;
@@ -4820,72 +4892,156 @@ public sealed partial class MainWindow : Window
             if (compatible.Count == 0)
                 throw new InvalidOperationException("Нет активных профилей, совместимых с текущим ядром sing-box. Подробности указаны в результатах серверов.");
 
-            var prioritized = compatible
-                .Select((node, index) => (Node: node, Index: index))
-                .OrderBy(item => item.Node.LastLatencyMs ?? long.MaxValue)
-                .ThenBy(item => item.Index)
-                .Select(item => item.Node)
-                .ToList();
-            _autoSelectTotal = prioritized.Count;
-            _autoSelectProgress = 0;
+            // Save old values only as a last-resort fallback if direct probes are filtered.
+            var cachedLatencyById = compatible.ToDictionary(node => node.Id, node => node.LastLatencyMs, StringComparer.Ordinal);
 
+            // Stage 1: stop any previous tunnel, then run direct endpoint probes concurrently.
+            // WFP temporary endpoint leases preserve Kill Switch protection during the probes.
             await _engine.DisconnectAsync();
-            await Task.Delay(300);
+            await Task.Delay(150);
 
-            const int batchSize = 8;
-            var tested = 0;
-            foreach (var batch in prioritized.Chunk(batchSize))
+            _autoSelectTotal = compatible.Count;
+            _autoSelectProgress = 0;
+            var endpointResults = new List<(NodeProfile Node, long? Milliseconds, bool TcpReachable, string Summary)>();
+
+            foreach (var batch in compatible.Chunk(AutoSelectProbeParallelism))
             {
-                var batchSuccesses = new List<(NodeProfile Node, long Milliseconds, string Host)>();
-                foreach (var node in batch)
+                var batchResults = await Task.WhenAll(batch.Select(async node =>
                 {
                     try
                     {
-                        await _engine.ConnectAsync(node, probeSettings);
-                        if (_engine.Status.State != TunnelState.Running)
-                            throw new InvalidOperationException(_engine.Status.Message);
-
-                        var probe = await ProbeCurrentTunnelHttpWithFallbackAsync(probeSettings);
-                        batchSuccesses.Add((node, probe.Milliseconds, probe.Host));
-                        node.LastTunnelLatencyMs = probe.Milliseconds;
-                        node.LastProbeStatus = $"Через VPN: HTTPS GET {probe.Milliseconds} мс · ответ от {probe.Host}";
-                        node.LastProbeAt = DateTimeOffset.UtcNow;
-                        _probeSummaries[node.Id] = node.LastProbeStatus;
+                        var probe = await ProbeAutoSelectEndpointAsync(node, probeSettings);
+                        return (
+                            Node: node,
+                            Milliseconds: (long?)probe.Milliseconds,
+                            TcpReachable: probe.TcpReachable,
+                            Summary: probe.Summary);
                     }
                     catch (Exception ex)
                     {
-                        node.LastProbeStatus = "Ошибка проверки через VPN: " + ex.Message;
-                        node.LastProbeAt = DateTimeOffset.UtcNow;
-                        _probeSummaries[node.Id] = node.LastProbeStatus;
+                        var detail = ex is OperationCanceledException or TimeoutException
+                            ? "тайм-аут прямой проверки endpoint"
+                            : ex.Message;
+                        return (
+                            Node: node,
+                            Milliseconds: (long?)null,
+                            TcpReachable: false,
+                            Summary: "Прямая проверка endpoint не прошла: " + detail);
                     }
-                    finally
-                    {
-                        try { await _engine.DisconnectAsync(); }
-                        catch (Exception ex) { StartupLog.Write("Не удалось остановить пробное VPN-подключение", ex); }
-                        tested++;
-                        _autoSelectProgress = tested;
-                        RenderCurrentPage();
-                    }
+                }));
+
+                endpointResults.AddRange(batchResults);
+                foreach (var result in batchResults)
+                {
+                    result.Node.LastProbeStatus = result.Summary;
+                    result.Node.LastProbeAt = DateTimeOffset.UtcNow;
+                    result.Node.LastLatencyMs = result.TcpReachable ? result.Milliseconds : null;
+                    _probeSummaries[result.Node.Id] = result.Summary;
                 }
 
-                if (batchSuccesses.Count > 0)
+                _autoSelectProgress += batchResults.Length;
+                RenderCurrentPage();
+            }
+
+            // Prefer freshly measured TCP connect times; DNS-only UDP candidates follow them.
+            // Cached values are used only to fill gaps or when direct probes all fail.
+            var tcpRanked = endpointResults
+                .Where(result => result.TcpReachable && result.Milliseconds.HasValue)
+                .OrderBy(result => result.Milliseconds ?? long.MaxValue)
+                .Select(result => result.Node)
+                .ToList();
+            var udpRanked = endpointResults
+                .Where(result => !result.TcpReachable && result.Milliseconds.HasValue)
+                .OrderBy(result => result.Milliseconds ?? long.MaxValue)
+                .Select(result => result.Node)
+                .ToList();
+            var freshlyRankedIds = tcpRanked.Concat(udpRanked)
+                .Select(node => node.Id)
+                .ToHashSet(StringComparer.Ordinal);
+            var cachedFallback = compatible
+                .Where(node => !freshlyRankedIds.Contains(node.Id))
+                .OrderBy(node => cachedLatencyById[node.Id] ?? long.MaxValue)
+                .ToList();
+            var prioritized = tcpRanked
+                .Concat(udpRanked)
+                .Concat(cachedFallback)
+                .DistinctBy(node => node.Id)
+                .ToList();
+
+            var finalists = prioritized.Take(AutoSelectHttpsCandidateLimit).ToList();
+            _autoSelectTotal = compatible.Count + finalists.Count;
+            _autoSelectProgress = compatible.Count;
+            RenderCurrentPage();
+
+            // Stage 2: validate up to eight best candidates one at a time with a real
+            // HTTPS GET through the candidate's own VPN tunnel. The first valid candidate
+            // in the TCP-ranked order wins; there is no need to start every remaining tunnel.
+            var tested = 0;
+            foreach (var node in finalists)
+            {
+                try
                 {
-                    var best = batchSuccesses.OrderBy(item => item.Milliseconds).First();
-                    selected = best.Node;
-                    selectedTunnelLatency = best.Milliseconds;
-                    selectedProbeHost = best.Host;
-                    break;
+                    await _engine.ConnectAsync(node, probeSettings);
+                    if (_engine.Status.State != TunnelState.Running)
+                        throw new InvalidOperationException(_engine.Status.Message);
+
+                    var probe = await ProbeCurrentTunnelHttpWithFallbackAsync(
+                        probeSettings,
+                        maximumUrls: 2,
+                        timeoutSecondsOverride: 2,
+                        forceGet: true);
+
+                    node.LastTunnelLatencyMs = probe.Milliseconds;
+                    node.LastProbeStatus = $"Через VPN: HTTPS GET {probe.Milliseconds} мс · ответ от {probe.Host}";
+                    node.LastProbeAt = DateTimeOffset.UtcNow;
+                    _probeSummaries[node.Id] = node.LastProbeStatus;
+
+                    // Tear down the probe settings (which may temporarily include TornexVPN.exe
+                    // in split-tunnel allow rules), then reconnect with the user's exact settings.
+                    await _engine.DisconnectAsync();
+                    await Task.Delay(150);
+                    await _engine.ConnectAsync(node, originalSettings);
+                    if (_engine.Status.State != TunnelState.Running)
+                        throw new InvalidOperationException("HTTPS-проверка прошла, но повторное подключение с исходными настройками не удалось: " + _engine.Status.Message);
+
+                    selected = node;
+                    selectedTunnelLatency = probe.Milliseconds;
+                    selectedProbeHost = probe.Host;
+                    _snapshot.SelectedNodeId = node.Id;
                 }
+                catch (Exception ex)
+                {
+                    node.LastProbeStatus = "Ошибка проверки через VPN: " + ex.Message;
+                    node.LastProbeAt = DateTimeOffset.UtcNow;
+                    _probeSummaries[node.Id] = node.LastProbeStatus;
+                }
+                finally
+                {
+                    if (selected is null || selected.Id != node.Id)
+                    {
+                        try
+                        {
+                            if (_engine.Status.State != TunnelState.Disconnected)
+                                await _engine.DisconnectAsync();
+                        }
+                        catch (Exception ex)
+                        {
+                            StartupLog.Write("Не удалось остановить пробное VPN-подключение", ex);
+                        }
+                    }
+
+                    tested++;
+                    _autoSelectProgress = compatible.Count + tested;
+                    RenderCurrentPage();
+                }
+
+                if (selected is not null) break;
             }
 
             if (selected is null)
-                throw new InvalidOperationException("Не найден рабочий сервер: ни один кандидат не ответил на HTTPS-проверку через VPN.");
+                throw new InvalidOperationException("Не найден рабочий сервер: ни один из восьми приоритетных кандидатов не прошёл HTTPS-проверку через собственный VPN-туннель.");
 
-            await _engine.ConnectAsync(selected, originalSettings);
-            if (_engine.Status.State != TunnelState.Running)
-                throw new InvalidOperationException("Победивший сервер не удалось повторно подключить: " + _engine.Status.Message);
-
-            _snapshot.SelectedNodeId = selected.Id;
+            await SaveSnapshotAsync();
         }
         catch (Exception ex)
         {
@@ -4896,11 +5052,17 @@ public sealed partial class MainWindow : Window
         {
             if (selected is null)
             {
-                try { await _engine.DisconnectAsync(); }
+                try
+                {
+                    if (_engine.Status.State != TunnelState.Disconnected)
+                        await _engine.DisconnectAsync();
+                }
                 catch (Exception ex) { StartupLog.Write("Не удалось остановить VPN после неудачного автовыбора", ex); }
+
                 _snapshot.SelectedNodeId = previousSelectedId is not null && _snapshot.Nodes.Any(node => node.Id == previousSelectedId)
                     ? previousSelectedId : null;
             }
+
             try { await SaveSnapshotAsync(); }
             catch (Exception ex) { StartupLog.Write("Не удалось сохранить результат автовыбора", ex); }
             _autoSelectRunning = false;
@@ -4936,29 +5098,43 @@ public sealed partial class MainWindow : Window
         return probe;
     }
 
-    private static async Task<(long Milliseconds, string Host)> ProbeCurrentTunnelHttpWithFallbackAsync(AppSettings settings)
+    private static async Task<(long Milliseconds, string Host)> ProbeCurrentTunnelHttpWithFallbackAsync(
+        AppSettings settings,
+        int maximumUrls = 4,
+        int? timeoutSecondsOverride = null,
+        bool forceGet = false)
     {
+        if (maximumUrls is < 1 or > 4)
+            throw new ArgumentOutOfRangeException(nameof(maximumUrls));
+
         var urls = new[]
         {
             settings.PingTestUrl,
             "https://www.cloudflare.com/cdn-cgi/trace",
             "https://www.gstatic.com/generate_204",
             "https://cp.cloudflare.com/generate_204"
-        }.Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.OrdinalIgnoreCase);
+        }.Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(maximumUrls);
+
         Exception? lastError = null;
-        var timeoutSeconds = Math.Clamp(settings.PingTimeoutSeconds, 1, 6);
+        var timeoutSeconds = timeoutSecondsOverride.HasValue
+            ? Math.Clamp(timeoutSecondsOverride.Value, 1, 6)
+            : Math.Clamp(settings.PingTimeoutSeconds, 1, 6);
         foreach (var url in urls)
         {
             try
             {
-                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
                     string.IsNullOrWhiteSpace(uri.Host) || !string.IsNullOrEmpty(uri.UserInfo))
                     throw new InvalidOperationException("URL HTTPS-проверки некорректен.");
 
                 var probeSettings = settings.Clone();
                 probeSettings.PingTestUrl = uri.AbsoluteUri;
-                probeSettings.PingMethod = settings.PingMethod == "proxy_head" ? "proxy_head" : "proxy_get";
-                probeSettings.PingMode = settings.PingMode;
+                probeSettings.PingMethod = forceGet
+                    ? "proxy_get"
+                    : settings.PingMethod == "proxy_head" ? "proxy_head" : "proxy_get";
+                probeSettings.PingMode = forceGet ? "default" : settings.PingMode;
                 probeSettings.PingTimeoutSeconds = timeoutSeconds;
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
                 var elapsed = await ProbeCurrentTunnelHttpAsync(probeSettings, timeout.Token);
@@ -4973,7 +5149,6 @@ public sealed partial class MainWindow : Window
         if (lastError is TimeoutException timeoutError) throw timeoutError;
         throw new InvalidOperationException(lastError?.Message ?? "Нет HTTPS-ответа через VPN.");
     }
-
     private async Task ExportSelectedConfigAsync()
     {
         var selected = SelectedNode();
