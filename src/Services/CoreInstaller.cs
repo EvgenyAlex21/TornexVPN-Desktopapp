@@ -11,7 +11,6 @@ namespace TornexVPN.Desktop.Services;
 public sealed class CoreInstaller
 {
     public const string PinnedVersion = "1.14.6";
-    // SHA-256 for sing-box-1.14.6-windows-amd64.zip from the upstream package manifest.
     private const string PinnedWindowsAmd64Sha256 = "c298c9c295d320ac838aa284a36121cd6f1450feb6768b56fa4ed59f0d24517b";
     private const int MaxCoreArchiveBytes = 100_000_000;
     private static readonly HttpClient Http = CreateClient();
@@ -123,7 +122,6 @@ public sealed class CoreInstaller
             if (!File.Exists(Path.Combine(staging, "sing-box.exe")) || new FileInfo(Path.Combine(staging, "sing-box.exe")).Length < 1_000_000)
                 throw new InvalidDataException("Загруженный sing-box.exe выглядит неполным.");
             var destination = AppPaths.CoreExecutable;
-            // Install supporting runtime files first and replace the executable last.
             foreach (var file in Directory.GetFiles(staging).Where(f => !Path.GetFileName(f).Equals("sing-box.exe", StringComparison.OrdinalIgnoreCase)))
             {
                 var target = Path.Combine(AppPaths.CoreDirectory, Path.GetFileName(file));

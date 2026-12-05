@@ -111,7 +111,6 @@ internal static class PublicHttpsClient
 
         if (address.AddressFamily == AddressFamily.InterNetworkV6)
         {
-            // Accept only global-unicast 2000::/3, excluding documentation space.
             var globalUnicast = (b[0] & 0xE0) == 0x20;
             var documentation = b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8;
             return globalUnicast && !documentation;

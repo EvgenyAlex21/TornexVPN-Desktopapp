@@ -48,7 +48,6 @@ public static class SingBoxConfigBuilder
         return json;
     }
 
-    // ── Ссылка (vless://, trojan://, …) ────────────────────────────────────────────────────
     private static JsonObject BuildFromLink(string raw, AppSettings settings, BuildOptions options)
     {
         var outbound = BuildOutbound(raw);
@@ -74,7 +73,6 @@ public static class SingBoxConfigBuilder
 
     private static JsonObject LogSection(AppSettings settings) => new JsonObject().Put("level", settings.LogLevel).Put("timestamp", true);
 
-    // ── WireGuard ──────────────────────────────────────────────────────────────────────────
     private static JsonObject BuildWireGuard(string raw, AppSettings settings, BuildOptions options)
     {
         var config = WireGuardConfig.Parse(raw);
@@ -110,7 +108,6 @@ public static class SingBoxConfigBuilder
         return root;
     }
 
-    // ── experimental: cache_file + clash_api ───────────────────────────────────────────────
     private static void ApplyExperimental(JsonObject config, AppSettings settings, BuildOptions options, bool forceCache)
     {
         var needsCache = forceCache || settings.RemoteRuleSets.Any(x => x.Enabled) || settings.FakeDnsEnabled;
@@ -125,7 +122,6 @@ public static class SingBoxConfigBuilder
             var cache = experimental.Obj("cache_file") ?? new JsonObject();
             experimental["cache_file"] = cache;
             cache.Put("enabled", true);
-            // Windows: рабочий каталог sing-box.exe может быть недоступен для записи — кэш кладём в папку данных.
             if (!string.IsNullOrWhiteSpace(options.DataDirectory)) cache.Put("path", Path.Combine(options.DataDirectory, "cache.db"));
             if (settings.FakeDnsEnabled) cache.Put("store_fakeip", true);
         }
@@ -138,7 +134,6 @@ public static class SingBoxConfigBuilder
         }
     }
 
-    // ── TUN ────────────────────────────────────────────────────────────────────────────────
     private static JsonObject BuildTunInbound(AppSettings settings)
     {
         var processes = RoutingPolicyCompiler.NormalizeProcessNames(settings.SelectedPackages);
@@ -199,7 +194,6 @@ public static class SingBoxConfigBuilder
         inbound["address"] = J.ArrOf(addresses);
     }
 
-    // ── Локальные прокси ───────────────────────────────────────────────────────────────────
     private static void AddLocalProxyInbounds(JsonArray inbounds, AppSettings s)
     {
         if (!s.LocalProxyEnabled) return;
@@ -222,7 +216,6 @@ public static class SingBoxConfigBuilder
         Add("tornex-http-in", "http", s.LocalHttpPort);
     }
 
-    // ── Продвинутые параметры outbound ─────────────────────────────────────────────────────
     private static void ApplyAdvancedOutboundOptions(JsonObject outbound, AppSettings s)
     {
         var type = outbound.Str("type");
@@ -234,7 +227,6 @@ public static class SingBoxConfigBuilder
         if (s.UdpFragmentEnabled) outbound.Put("udp_fragment", true); else outbound.Remove("udp_fragment");
         if (type == "vless")
         {
-            // Windows: официальное ядро не знает поле encryption (значение "none" — поведение по умолчанию).
             if (outbound.Str("encryption") is "none" or "") outbound.Remove("encryption");
             if (s.VlessPacketEncoding == "disabled") outbound.Remove("packet_encoding");
             else outbound.Put("packet_encoding", s.VlessPacketEncoding);
@@ -244,7 +236,6 @@ public static class SingBoxConfigBuilder
                 .Put("fragment_fallback_delay", $"{s.TlsFragmentFallbackDelayMillis}ms");
     }
 
-    // ── DNS ────────────────────────────────────────────────────────────────────────────────
     private static JsonObject BuildDnsConfig(AppSettings s, string detourTag, List<JsonObject>? overrideResolvers = null)
     {
         var servers = new JsonArray { BootstrapDnsServer(s) };
@@ -324,7 +315,6 @@ public static class SingBoxConfigBuilder
         return $"{baseTag}-{suffix}";
     }
 
-    // ── Пользовательский JSON ──────────────────────────────────────────────────────────────
     private static JsonObject BuildCustomJson(string raw, AppSettings settings, BuildOptions options)
     {
         var supplied = JsonNode.Parse(raw) as JsonObject ?? throw new FormatException("Профиль не содержит JSON-конфигурацию sing-box.");
@@ -368,7 +358,6 @@ public static class SingBoxConfigBuilder
         J.Require(outbounds.Count > 0 && outbounds.Objects().Any(x => x.Has("type")),
             "Для запуска требуется sing-box JSON с массивом outbounds и полями type; Xray JSON должен пройти конвертацию в поддерживаемый формат");
 
-        // Сгенерированные правила ссылаются на direct/block; в пользовательском JSON их может не быть.
         if (!outbounds.Objects().Any(x => x.Str("tag") == "direct")) outbounds.Add(new JsonObject().Put("type", "direct").Put("tag", "direct"));
         if (!outbounds.Objects().Any(x => x.Str("tag") == "block")) outbounds.Add(new JsonObject().Put("type", "block").Put("tag", "block"));
 
@@ -381,7 +370,6 @@ public static class SingBoxConfigBuilder
         if (mode == RoutingPolicyCompiler.ModeInclude)
             J.Require(processes.Count > 0, "Режим «Только выбранные» требует хотя бы одного выбранного приложения");
 
-        // Windows: если TUN нет в профиле — добавляем (Android требует его в JSON).
         var tunInbounds = inbounds.Objects().Where(x => x.Str("type") == "tun").ToList();
         if (tunInbounds.Count == 0)
         {
@@ -434,7 +422,6 @@ public static class SingBoxConfigBuilder
             finalTag = VpnLatencyConfig.GroupTag;
         }
 
-        // Windows: правила, зависящие от Android, вычищаем (package_name и т.п.).
         var existingRules = route.Arr("rules") ?? new JsonArray();
         J.Require(route["rules"] is null || route["rules"] is JsonArray, "В custom JSON параметр route.rules должен быть массивом");
         for (var i = existingRules.Count - 1; i >= 0; i--)
@@ -505,9 +492,6 @@ public static class SingBoxConfigBuilder
             foreach (var item in config.Arr(key).Objects())
                 if (item.Str("tag") is { Length: > 0 } t) usedTags.Add(t);
 
-        // Reserve every imported server tag before generating our bootstrap tag. DNS
-        // upstreams addressed by hostname need an explicit resolver; relying on the
-        // Windows system resolver would fail closed under WFP and could leak DNS.
         for (var index = 0; index < servers.Count; index++)
         {
             var server = servers[index] as JsonObject ?? throw new FormatException($"dns.servers[{index}] должен быть JSON-объектом");
@@ -581,7 +565,6 @@ public static class SingBoxConfigBuilder
         return bootstrapTag;
     }
 
-    // ── Outbound из ссылки ─────────────────────────────────────────────────────────────────
     private static JsonObject BuildOutbound(string raw)
     {
         var scheme = raw.Contains("://") ? raw[..raw.IndexOf("://", StringComparison.Ordinal)].ToLowerInvariant() : "";
@@ -691,7 +674,6 @@ public static class SingBoxConfigBuilder
             }
         }
         var parsed = ParsedUri.Parse($"ss://x@{hostPort}{(query.Length > 0 ? "?" + query : "")}");
-        // Данные авторизации передаём «как есть» (уже раскодированы), потому что пароль может содержать спецсимволы.
         return new ParsedUri { Scheme = "ss", RawUserInfo = Uri.EscapeDataString(userInfo), Host = parsed.Host, Port = parsed.Port, RawQuery = parsed.RawQuery };
     }
 

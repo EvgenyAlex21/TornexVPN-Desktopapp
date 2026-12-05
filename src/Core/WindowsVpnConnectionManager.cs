@@ -27,15 +27,12 @@ public static class WindowsVpnConnectionManager
         if (result == ErrorSuccess && connectionCount == 0) return [];
         if (result != ErrorBufferTooSmall && result != ErrorSuccess)
             throw new Win32Exception((int)result, "Не удалось получить список активных Windows VPN-подключений.");
-        // The first sizing call may not populate connectionCount; rely on requiredBytes.
         if (requiredBytes == 0) return [];
 
         var structureSize = Marshal.SizeOf<RasConnection>();
         var buffer = Marshal.AllocHGlobal(checked((int)requiredBytes));
         try
         {
-            // RAS requires dwSize to be initialized in every element of the output array,
-            // not only in the first structure. Pre-initialize the whole allocated buffer.
             var emptyEntry = new RasConnection
             {
                 Size = checked((uint)structureSize),
@@ -56,8 +53,6 @@ public static class WindowsVpnConnectionManager
             for (var index = 0; index < connectionCount; index++)
             {
                 var item = Marshal.PtrToStructure<RasConnection>(IntPtr.Add(buffer, checked(index * structureSize)));
-                // RAS exposes regular dial-up connections too. Only entries whose device
-                // type is explicitly "vpn" are candidates for automatic VPN disconnect.
                 if (!string.Equals(item.DeviceType, "vpn", StringComparison.OrdinalIgnoreCase)) continue;
                 if (item.Handle == IntPtr.Zero) continue;
                 connections.Add(new RasVpnConnection(
@@ -132,8 +127,6 @@ public static class WindowsVpnConnectionManager
 
         var targetHandles = connections.Select(item => item.Handle).ToHashSet();
         var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
-        // RasHangUp is asynchronous. Give RAS at least the documented settle interval,
-        // then poll exact handles so another session with the same profile name is not mistaken for this connection.
         await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken);
         while (DateTimeOffset.UtcNow < deadline)
         {

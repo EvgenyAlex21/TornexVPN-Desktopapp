@@ -36,7 +36,6 @@ public static class WindowsProcessCatalog
                     executableName,
                     executablePath,
                     group);
-                // Prefer a running process record; it reflects the exact executable currently in use.
                 if (!entries.TryGetValue(executableName, out var current) ||
                     (group == "Запущенные" && current.Group != "Запущенные"))
                     entries[executableName] = entry;
@@ -59,9 +58,6 @@ public static class WindowsProcessCatalog
             finally { process.Dispose(); }
         }
 
-        // Discover installed Win32 applications from both machine/user uninstall registry views.
-        // We only accept DisplayIcon targets that resolve to an existing .exe; UninstallString is
-        // never executed or treated as an application launch target.
         foreach (var registration in EnumerateInstalledApplications())
             Add(registration.DisplayName, registration.ExecutablePath, "Установленные");
 

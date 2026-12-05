@@ -120,13 +120,11 @@ internal sealed class NxHome
             items.Children.Add(BuildConnectionPanel(compact, selected != null));
         }
 
-        // Автовыбор быстрого сервера
         items.Children.Add(Nx.GhostButton(
             _ctx.AutoSelectRunning ? $"Проверяем серверы: {_ctx.AutoSelectProgress}/{_ctx.AutoSelectTotal}" : "Автовыбор быстрого сервера",
             _ctx.OnAutoSelect, Nx.Icons.Speed,
             enabled: _ctx.AutoSelectAvailable && !_ctx.AutoSelectRunning, loading: _ctx.AutoSelectRunning));
 
-        // «Что пошло не так»
         if (Failed && !string.IsNullOrWhiteSpace(_ctx.Message))
         {
             var errorColumn = new StackPanel();
@@ -137,10 +135,8 @@ internal sealed class NxHome
             items.Children.Add(Nx.Card(errorColumn, borderColor: Nx.A(Nx.Red, 0.45), container: Nx.A(Nx.Red, 0.07)));
         }
 
-        // Выбранный сервер / пустое состояние
         items.Children.Add(selected == null ? BuildEmptyServerCard() : BuildSelectedCard(selected));
 
-        // Загрузка / Отдача
         var traffic = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 12 };
         var tr = _ctx.Traffic;
         var live = Connected && tr.Available;
@@ -153,7 +149,6 @@ internal sealed class NxHome
 
         if (_ctx.ShowMemoryMonitor) items.Children.Add(BuildMemoryCard());
 
-        // Серверы / Подписки / Избранное
         var stats = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*,*"), ColumnSpacing = 12 };
         var s1 = StatTile("Серверы", _ctx.Snapshot.Nodes.Count.ToString());
         var s2 = StatTile("Подписки", _ctx.Snapshot.Subscriptions.Count.ToString());
@@ -162,11 +157,9 @@ internal sealed class NxHome
         stats.Children.Add(s1); stats.Children.Add(s2); stats.Children.Add(s3);
         items.Children.Add(stats);
 
-        // Карточки подписок
         foreach (var sub in _ctx.Snapshot.Subscriptions.Where(s => s.ShowOnHome).OrderByDescending(s => s.Pinned))
             items.Children.Add(BuildSubscriptionCard(sub));
 
-        // Экспорт
         items.Children.Add(Nx.GhostButton("Экспорт конфигурации sing-box", _ctx.OnExportSelected, Nx.Icons.Lock, enabled: selected != null));
 
         var holder = new Border
@@ -186,7 +179,6 @@ internal sealed class NxHome
         return root;
     }
 
-    // ── Верхняя панель: логотип + «Tornex» + статус ────────────────────────────────────────
     private Control BuildTopBar()
     {
         var logo = new Border
@@ -210,7 +202,6 @@ internal sealed class NxHome
         return new Border { Background = Nx.B(Nx.A(Nx.Bg, 0.98)), Child = grid };
     }
 
-    // ── Панель подключения ─────────────────────────────────────────────────────────────────
     private StackPanel BuildConnectionPanel(bool compact, bool hasSelectedServer)
     {
         var hasServers = _ctx.Snapshot.Nodes.Count > 0;
@@ -252,7 +243,6 @@ internal sealed class NxHome
         return panel;
     }
 
-    // ── Карточка выбранного сервера ────────────────────────────────────────────────────────
     private Control BuildSelectedCard(NodeProfile selected)
     {
         var column = new StackPanel();
@@ -277,7 +267,6 @@ internal sealed class NxHome
         head.Children.Add(chevron);
         column.Children.Add(head);
 
-        // Строка «Проверить» + пилюли
         var probeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 8, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         var probeContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7, VerticalAlignment = VerticalAlignment.Center };
         if (_ctx.SelectedProbeRunning) probeContent.Children.Add(new Spinner(14, Nx.Cyan));
@@ -309,7 +298,6 @@ internal sealed class NxHome
         return Nx.Card(column, onClick: () => _ctx.OnOpenSelectedServer(selected));
     }
 
-    // ── Пустое состояние ───────────────────────────────────────────────────────────────────
     private Control BuildEmptyServerCard()
     {
         var hasServers = _ctx.Snapshot.Nodes.Count > 0;
@@ -343,7 +331,6 @@ internal sealed class NxHome
         return Nx.Card(column);
     }
 
-    // ── Плитки ─────────────────────────────────────────────────────────────────────────────
     private static string RateOrDash(bool live, long bytesPerSecond) => live ? Nx.FormatRate(bytesPerSecond) : "—";
 
     /// <summary>Обновляет плитки трафика на месте (без пересборки страницы).</summary>
@@ -403,7 +390,6 @@ internal sealed class NxHome
         return Nx.Card(grid);
     }
 
-    // ── Карточка подписки ──────────────────────────────────────────────────────────────────
     private Control BuildSubscriptionCard(SubscriptionProfile sub)
     {
         var column = new StackPanel();

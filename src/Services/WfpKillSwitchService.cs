@@ -71,8 +71,6 @@ public static class WfpKillSwitchService
             var keyV6 = BlockV6;
             var resultV4 = FwpmFilterGetByKey0(engine, ref keyV4, out filterV4);
             var resultV6 = FwpmFilterGetByKey0(engine, ref keyV6, out filterV6);
-            // Treat either surviving family filter as enabled so the recovery UI remains visible
-            // if a third-party component or partial OS failure removes only one filter.
             return resultV4 == 0 || resultV6 == 0;
         }
         catch { return false; }
@@ -220,7 +218,7 @@ public static class WfpKillSwitchService
                 }
                 catch (NetworkInformationException) { }
             }
-            Thread.Sleep(150); // The TUN adapter can appear a short time after sing-box starts.
+            Thread.Sleep(150); 
         }
         throw new InvalidOperationException($"Не найден активный Windows TUN-интерфейс с адресом {address}. Убедитесь, что sing-box создал виртуальный адаптер и присвоил ему адрес из настроек Tornex.");
     }
@@ -307,8 +305,6 @@ public static class WfpKillSwitchService
             {
                 FilterKey = filterKey,
                 DisplayData = new FwpmDisplayData0 { Name = namePtr, Description = descriptionPtr },
-                // Permit filters clear the action right so they can override this sublayer's
-                // catch-all block. They are restricted to loopback, the app binaries, and TUN LUID.
                 Flags = FilterPersistent | (actionType == ActionPermit ? FilterClearActionRight : 0),
                 LayerKey = layerKey,
                 SublayerKey = SublayerKey,

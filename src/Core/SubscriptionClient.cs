@@ -15,7 +15,6 @@ public sealed record SubscriptionFetchResult(
 /// <summary>HTTPS subscription downloader with redirect, size and metadata validation.</summary>
 public sealed class SubscriptionClient
 {
-    // Match the Android client's 1.5 MiB subscription response limit.
     private const int MaxResponseBytes = 1_500_000;
     private const int MaxRedirects = 3;
     public async Task<SubscriptionFetchResult> FetchAsync(
@@ -35,7 +34,6 @@ public sealed class SubscriptionClient
         {
             AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
-            // Insecure TLS is an explicit per-subscription opt-in and remains off by default.
             ServerCertificateCustomValidationCallback = (_, _, _, errors) =>
                 allowInsecureTls || errors == SslPolicyErrors.None
         };
@@ -52,7 +50,6 @@ public sealed class SubscriptionClient
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
             request.Headers.TryAddWithoutValidation("User-Agent", safeUserAgent);
             request.Headers.Accept.ParseAdd("text/plain, application/json, */*");
-            // Never forward HWID cookies to a different origin after a redirect.
             if (!string.IsNullOrWhiteSpace(cookie) &&
                 string.Equals(current.GetLeftPart(UriPartial.Authority), originalCookieOrigin, StringComparison.OrdinalIgnoreCase))
                 request.Headers.TryAddWithoutValidation("Cookie", cookie.Replace("\r", "").Replace("\n", ""));

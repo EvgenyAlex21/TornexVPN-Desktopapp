@@ -15,7 +15,6 @@ namespace TornexVPN.Desktop.UI;
 /// </summary>
 internal static class Nx
 {
-    // ── Палитра (изменяемая, как Nx.* в Android) ───────────────────────────────────────────
     public static Color Bg, Surface, SurfaceHigh, Line, Text, Muted, Violet, Cyan, Green, Amber, Red;
     public static readonly Color OnBrand = Color.Parse("#FF0B0820");
     public static readonly Color OnPower = Color.Parse("#FF06070C");
@@ -61,11 +60,9 @@ internal static class Nx
     /// <summary>Desktop analogue of Material You: use the Windows system highlight/accent color.</summary>
     public static void ApplySystemAccent(Color accent)
     {
-        // Avoid near-black or near-white system colors that would disappear on either theme.
         var luminance = (0.2126 * accent.R + 0.7152 * accent.G + 0.0722 * accent.B) / 255.0;
         if (luminance < 0.18 || luminance > 0.88) return;
         Violet = accent;
-        // Keep the secondary hue readable and distinct while following the system accent.
         Cyan = Color.FromRgb(
             (byte)Math.Clamp((accent.R * 0.45) + (0x22 * 0.55), 0, 255),
             (byte)Math.Clamp((accent.G * 0.45) + (0xD3 * 0.55), 0, 255),
@@ -81,7 +78,6 @@ internal static class Nx
         Green = Color.Parse(green); Amber = Color.Parse(amber); Red = Color.Parse(red);
     }
 
-    // ── Вспомогательные функции ────────────────────────────────────────────────────────────
     public static IBrush B(Color c) => new SolidColorBrush(c);
     public static Color A(Color c, double alpha) => Color.FromArgb((byte)Math.Clamp(Math.Round(alpha * 255), 0, 255), c.R, c.G, c.B);
 
@@ -106,7 +102,6 @@ internal static class Nx
         _ => Muted
     };
 
-    // ── Форматирование (MainActivity.kt: formatDuration/formatBytes/formatRate) ────────────
     public static string FormatDuration(TimeSpan span)
     {
         var seconds = (long)Math.Max(0, span.TotalSeconds);
@@ -125,7 +120,6 @@ internal static class Nx
 
     public static string FormatRate(long value) => FormatBytes(value) + "/с";
 
-    // ── Базовые текстовые элементы ─────────────────────────────────────────────────────────
     public static TextBlock Label(string text, double size, Color color, FontWeight? weight = null, double letterSpacing = 0,
         int maxLines = 0, bool ellipsis = false, bool wrap = false)
     {
@@ -143,7 +137,6 @@ internal static class Nx
         return tb;
     }
 
-    // ── Иконки (Material Icons, viewBox 24×24 — те же, что использует Android) ─────────────
     public static class Icons
     {
         public const string Home = "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z";
@@ -178,12 +171,8 @@ internal static class Nx
         return new Viewbox { Width = size, Height = size, Child = path, Stretch = Stretch.Uniform };
     }
 
-    // ── Интерактивность (курсор «рука» + hover) ────────────────────────────────────────────
     private static void MakeClickable(Border target, Action onClick, Func<bool>? enabled = null)
     {
-        // A Border is not a ButtonBase: relying on InitialPressMouseButton in PointerReleased
-        // loses clicks on some Windows/Avalonia pointer paths. Capture the pointer on press and
-        // pair the release with that press; this also makes touch/pen input deterministic.
         var armed = false;
         target.Focusable = true;
         target.Cursor = new Cursor(StandardCursorType.Hand);
@@ -214,8 +203,6 @@ internal static class Nx
         };
         target.PointerCaptureLost += (_, _) =>
         {
-            // Horizontal chip-rail dragging may take capture from this clickable border.
-            // Disarm it so the next normal click starts from a clean state.
             armed = false;
             target.Opacity = 1;
         };
@@ -248,7 +235,6 @@ internal static class Nx
         return button;
     }
 
-    // ── NxCard ─────────────────────────────────────────────────────────────────────────────
     public static Border Card(Control content, Action? onClick = null, Color? borderColor = null,
         Color? container = null, double padding = 16)
     {
@@ -280,7 +266,6 @@ internal static class Nx
         return panel;
     }
 
-    // ── NxPill ─────────────────────────────────────────────────────────────────────────────
     public static Border Pill(string text, Color color) => new()
     {
         CornerRadius = new CornerRadius(50),
@@ -335,8 +320,7 @@ internal static class Nx
         timer.Start();
     }
 
-    // ── NxScreenTitle / NxSectionLabel ─────────────────────────────────────────────────────
-    public static Control ScreenTitle(string title, string? subtitle = null)
+=    public static Control ScreenTitle(string title, string? subtitle = null)
     {
         var col = new StackPanel { Margin = new Thickness(0, 8, 0, 4) };
         col.Children.Add(Label(title, 28, Text, FontWeight.Bold));
@@ -356,7 +340,6 @@ internal static class Nx
         return l;
     }
 
-    // ── Кнопки ─────────────────────────────────────────────────────────────────────────────
     public static Border PrimaryButton(string text, Action onClick, string? icon = null, bool enabled = true, bool loading = false)
     {
         var tint = enabled ? OnBrand : Muted;
@@ -367,8 +350,6 @@ internal static class Nx
         label.HorizontalAlignment = HorizontalAlignment.Center;
         label.TextAlignment = TextAlignment.Center;
         row.Children.Add(label);
-        // Симметричные боковые колонки удерживают группу иконка+текст ровно по центру,
-        // даже если ширина кнопки меняется на адаптивном макете.
         var centered = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,*"), HorizontalAlignment = HorizontalAlignment.Stretch };
         Grid.SetColumn(row, 1);
         centered.Children.Add(row);
@@ -421,7 +402,6 @@ internal static class Nx
         return b;
     }
 
-    // ── NxSwitchRow ────────────────────────────────────────────────────────────────────────
     public static Control SwitchRow(string title, string subtitle, bool checkedValue, Action<bool> onChange, bool enabled = true)
     {
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 6) };
@@ -438,7 +418,6 @@ internal static class Nx
         return grid;
     }
 
-    // ── NxSegmented ────────────────────────────────────────────────────────────────────────
     public static Control Segmented(IReadOnlyList<string> options, int selectedIndex, Action<int> onSelect)
     {
         if (options.Count == 0) return new Panel();
@@ -491,7 +470,6 @@ internal static class Nx
         };
     }
 
-    // ── NxSearchField ──────────────────────────────────────────────────────────────────────
     public static Control SearchField(string value, Action<string> onChange, string placeholder, string leadingIcon)
     {
         var box = new TextBox
@@ -527,13 +505,10 @@ internal static class Nx
         return border;
     }
 
-    // ── Боковая навигация (NxSideNav) ──────────────────────────────────────────────────────
     public sealed record NavItem(string Label, string Icon);
 
     public static Control SideNav(IReadOnlyList<NavItem> items, int selected, Action<int> onSelect)
     {
-        // Compact desktop rail inspired by v2rayN: icon-first navigation keeps the
-        // workspace wide even in a small resizable window. Labels remain available as tooltips.
         var column = new StackPanel
         {
             Spacing = 9,
@@ -575,7 +550,6 @@ internal static class Nx
         };
     }
 
-    // ── Нижняя навигация (NxBottomNav): Android portrait layout ───────────────────────────
     public static Control BottomNav(IReadOnlyList<NavItem> items, int selected, Action<int> onSelect)
     {
         var grid = new Grid
@@ -623,7 +597,6 @@ internal static class Nx
         };
     }
 
-    // ── Фон (NxBackground): Bg + вертикальный градиент акцента 16% → прозрачный (endY = 900) ─
     public static IBrush AccentWash(Color accent) => new LinearGradientBrush
     {
         StartPoint = new RelativePoint(0, 0, RelativeUnit.Absolute),
@@ -631,7 +604,6 @@ internal static class Nx
         GradientStops = [new GradientStop(A(accent, 0.16), 0), new GradientStop(Colors.Transparent, 1)]
     };
 
-    // ── ProtocolBadge ──────────────────────────────────────────────────────────────────────
     public static Control ProtocolBadge(string protocol, double size = 44)
     {
         var color = ProtocolColor(protocol);
@@ -656,7 +628,6 @@ internal static class Nx
         };
     }
 
-    // ── Прогресс-линия (LinearProgressIndicator, высота 6) ─────────────────────────────────
     public static Control LinearProgress(double fraction)
     {
         fraction = Math.Clamp(fraction, 0, 1);

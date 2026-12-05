@@ -30,7 +30,7 @@ public static class WindowsStartupService
         else
         {
             var query = await RunSchtasksAsync(["/Query", "/TN", TaskName], cancellationToken);
-            if (query.ExitCode != 0) return; // It is already absent.
+            if (query.ExitCode != 0) return; 
             var result = await RunSchtasksAsync(["/Delete", "/TN", TaskName, "/F"], cancellationToken);
             if (result.ExitCode != 0)
                 throw new InvalidOperationException("Не удалось удалить задачу автозапуска Tornex: " + result.Output.Trim());

@@ -160,8 +160,6 @@ internal static class Program
     private static void TryForwardActivation(IReadOnlyList<string> arguments)
     {
         Exception? lastError = null;
-        // The mutex becomes visible just before the primary process starts listening on its
-        // named pipe. Retry the short race rather than silently dropping a browser URI.
         for (var attempt = 0; attempt < 10; attempt++)
         {
             try

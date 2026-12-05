@@ -61,9 +61,6 @@ public sealed partial class App : Application
                 base.OnFrameworkInitializationCompleted();
                 StartupLog.Write($"base.OnFrameworkInitializationCompleted завершён. IsVisible={window.IsVisible}.");
 
-                // Show the lightweight placeholder before building the full visual tree.
-                // The old constructor built every control before the native window existed,
-                // so a stall inside BuildShell looked like a silent process with no window.
                 if (!window.IsVisible)
                 {
                     StartupLog.Write("Окно ещё не видимо — выполняется явный Show().");
@@ -127,7 +124,6 @@ public sealed partial class App : Application
                 var selected = loaded.Nodes.FirstOrDefault(n => n.Id == loaded.SelectedNodeId);
                 try
                 {
-                    // Restore WFP protection before any subscription refresh or autoconnect network work.
                     await _engine!.SetKillSwitchEnabledAsync(true, selected, loaded.Settings).ConfigureAwait(false);
                     StartupLog.Write("WFP Kill Switch восстановлен при запуске.");
                 }

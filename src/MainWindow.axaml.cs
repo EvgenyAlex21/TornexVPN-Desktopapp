@@ -25,7 +25,6 @@ namespace TornexVPN.Desktop;
 
 public sealed partial class MainWindow : Window
 {
-    // Все цвета привязаны к текущей палитре Nx, поэтому смена темы затрагивает каждый экран.
     private static Color Bg => Nx.Bg;
     private static Color Surface => Nx.Surface;
     private static Color SurfaceHigh => Nx.SurfaceHigh;
@@ -124,8 +123,6 @@ public sealed partial class MainWindow : Window
     {
         StartupLog.Write("MainWindow: вход в конструктор.");
         InitializeComponent();
-        // Keep the native Windows caption buttons (minimize, maximize/restore, close).
-        // The close button follows MinimizeToTray below; the tray menu contains the real Exit command.
         WindowDecorations = Avalonia.Controls.WindowDecorations.Full;
         ExtendClientAreaToDecorationsHint = false;
         CanMinimize = true;
@@ -162,9 +159,6 @@ public sealed partial class MainWindow : Window
             else StartupLog.Write($"Иконка окна не найдена: {iconPath}");
         }
         catch (Exception ex) { StartupLog.Write("Не удалось загрузить иконку окна", ex); }
-        // Keep the constructor intentionally lightweight. The previous version built the
-        // entire visual tree before the desktop lifetime could show the window. If any
-        // control/resource initialization stalled, Windows displayed no window at all.
         Content = CreateStartupPlaceholder();
         _engine.StatusChanged += OnEngineStatusChanged;
         _engine.LogLine += OnEngineLogLine;
@@ -305,7 +299,6 @@ public sealed partial class MainWindow : Window
         var settings = _snapshot.Settings;
         if (settings.KillSwitchEnabled)
         {
-            // With WFP active, never perform subscription/latency network requests outside the tunnel.
             if (!_engine.KillSwitchIsActive)
             {
                 _messageLine.Text = "Сетевые действия приостановлены: WFP Kill Switch запрошен, но фильтры не активны. Проверьте права администратора и состояние WFP.";
@@ -326,7 +319,6 @@ public sealed partial class MainWindow : Window
 
         await RefreshSubscriptionsOnLaunchAsync();
 
-        // Android-аналог pingOnLaunch: обновляем задержку активных профилей один раз после загрузки.
         if (!_pingOnLaunchTriggered && settings.PingOnLaunch)
         {
             _pingOnLaunchTriggered = true;
@@ -478,8 +470,6 @@ public sealed partial class MainWindow : Window
         if (_snapshotLoaded) _ = SaveSnapshotAsync();
         if (!_snapshot.Settings.MinimizeToTray || _trayIcon is null) return;
 
-        // The native X button hides TornexVPN instead of terminating it. This keeps the
-        // tray commands available even while disconnected; "Выход из TornexVPN" exits fully.
         e.Cancel = true;
         ShowInTaskbar = false;
         Hide();
@@ -586,7 +576,6 @@ public sealed partial class MainWindow : Window
                 }
                 if (File.Exists(argument))
                 {
-                    // Android opens MainActivity when a file is shared with the app.
                     ShowMainWindow();
                     await ImportFromPathAsync(argument);
                     continue;
@@ -607,7 +596,6 @@ public sealed partial class MainWindow : Window
                                 if (await EnsureNoCompetingVpnConnectionsAsync()) await _engine.ResumeAsync();
                             }
                             else if (_engineStatus.State is TunnelState.Disconnected or TunnelState.Failed) await ToggleConnectionAsync();
-                            // Running/Starting/Reconnecting already satisfy the Android START intent; never toggle them off.
                             break;
                         case "stop": await _engine.DisconnectAsync(); break;
                         case "restart": await RestartVpnAsync(); break;
@@ -652,8 +640,6 @@ public sealed partial class MainWindow : Window
         Grid.SetColumn(_contentHost, 1);
         _shellRoot.Children.Add(_contentHost);
 
-        // Все разделы используют один scroll-host и одинаковую ширину контента, как Android.
-        // В отличие от прежнего Windows-макета здесь нет второй глобальной шапки над экранами.
         _pageHost.HorizontalAlignment = HorizontalAlignment.Stretch;
         _pageHost.MaxWidth = 1040;
         var pageFrame = new Border
@@ -778,8 +764,7 @@ public sealed partial class MainWindow : Window
 
         var width = ClientSize.Width > 0 ? ClientSize.Width : Bounds.Width;
         if (width <= 0) width = 540;
-        // По запросу пользователя сохраняем нижнюю Android-панель навигации
-        // на всех размерах окна Windows. Боковая панель больше не используется.
+
         var layoutChanged = !_portraitLayout;
         _portraitLayout = true;
 
@@ -906,7 +891,7 @@ public sealed partial class MainWindow : Window
         {
             try
             {
-                var value = GetSysColor(13); // COLOR_HIGHLIGHT / Windows user accent.
+                var value = GetSysColor(13); 
                 Nx.ApplySystemAccent(Color.FromRgb((byte)(value & 0xFF), (byte)((value >> 8) & 0xFF), (byte)((value >> 16) & 0xFF)));
             }
             catch (Exception ex) { StartupLog.Write("Не удалось применить системный цвет Windows", ex); }
@@ -919,8 +904,6 @@ public sealed partial class MainWindow : Window
     {
         var index = Array.FindIndex(NavItems, x => x.Id == _page);
         var items = NavItems.Select(x => new Nx.NavItem(x.Label, x.Icon)).ToList();
-        // Не перестраиваем визуальное дерево прямо внутри Button.Click.
-        // Отложенный переход исключает удаление кнопки, пока Avalonia ещё обрабатывает её событие.
         Action<int> select = i =>
         {
             if (i < 0 || i >= NavItems.Length) return;
@@ -957,7 +940,6 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception ex)
             {
-                // Последний рубеж: ошибка навигации не должна молча завершать приложение.
                 StartupLog.Write($"Критическая ошибка при переходе в раздел '{page}'.", ex);
                 try
                 {
@@ -978,8 +960,6 @@ public sealed partial class MainWindow : Window
         CaptureCurrentPageUiState();
         if (_page == "servers" && page != "servers")
         {
-            // Focus is a one-navigation hint from Home, not a persistent override of a user's
-            // collapsed subscription state.
             _focusedNodeId = null;
             _focusedSubscriptionId = null;
         }
@@ -1139,7 +1119,6 @@ public sealed partial class MainWindow : Window
         _serverSearch = string.Empty;
         _snapshot.Settings.WindowsServerSearchQuery = string.Empty;
 
-        // As in Android HomeScreen, clear list-only filters so the requested item is not hidden.
         _snapshot.Settings.ServerProtocolFilter = "all";
         _snapshot.Settings.ServerPingFilter = "all";
         _snapshot.Settings.WindowsServerSearchQuery = _serverSearch;
@@ -1240,9 +1219,6 @@ public sealed partial class MainWindow : Window
     {
         var timeoutMs = Math.Clamp(settings.PingTimeoutSeconds, 3, 30) * 1000;
 
-        // UDP transports must be tested through their own sing-box outbound, even if the
-        // user's generic latency method is set to ICMP. In particular, WireGuard .conf
-        // profiles obtain the peer address/port from their embedded config, not Host/Port.
         if (UdpOnlyProbeProtocols.Contains(node.Protocol))
         {
             try
@@ -1334,7 +1310,6 @@ public sealed partial class MainWindow : Window
         var keepAlive = settings.PingMode == "keepalive";
         var repeats = settings.PingMode is "double" or "keepalive" ? 2 : 1;
         var method = settings.PingMethod == "proxy_head" ? HttpMethod.Head : HttpMethod.Get;
-        // Do not let a system HTTP proxy bypass the VPN tunnel during an RTT probe.
         using var handler = new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false };
         using var client = new HttpClient(handler) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
         long best = long.MaxValue;
@@ -1377,7 +1352,6 @@ public sealed partial class MainWindow : Window
         header.Children.Add(management);
         _pageHost.Children.Add(header);
 
-        // The Android import surface is a 2×2 action grid, followed by one full-width probe button.
         var importGrid = new Grid
         {
             RowDefinitions = new RowDefinitions("Auto,Auto"),
@@ -1520,7 +1494,6 @@ public sealed partial class MainWindow : Window
         {
             var allNodes = _snapshot.Nodes.Where(node => node.SubscriptionId == subscription.Id || subscription.NodeIds.Contains(node.Id, StringComparer.Ordinal)).ToList();
             var matched = SortNodes(queryNodes.Where(node => node.SubscriptionId == subscription.Id || subscription.NodeIds.Contains(node.Id, StringComparer.Ordinal)));
-            // Android keeps disabled/hidden subscriptions visible as management cards, but does not expand their nodes.
             if (matched.Count == 0 && subscription.Enabled && !subscription.HideServers && !string.IsNullOrWhiteSpace(search))
                 continue;
             if (allNodes.Count == 0 && subscription.Enabled && !subscription.HideServers)
@@ -1588,7 +1561,6 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                // Android reserves a 26 dp spacer instead of showing an inert chevron.
                 collapseButton = new Border { Width = 26, Height = 26, Background = Brushes.Transparent };
             }
             collapseButton.Margin = new Thickness(0, 0, 5, 0);
@@ -1768,8 +1740,6 @@ public sealed partial class MainWindow : Window
         double initialOffset = 0;
         var dragging = false;
 
-        // Chips capture the pointer themselves to support clicks. Listen even when that
-        // child has marked PointerPressed as handled, then take capture only after a drag threshold.
         scroll.AddHandler(InputElement.PointerPressedEvent, (_, e) =>
         {
             if (e.Pointer.Type != PointerType.Mouse || !e.GetCurrentPoint(scroll).Properties.IsLeftButtonPressed)
@@ -2073,8 +2043,6 @@ public sealed partial class MainWindow : Window
                 {
                     var key = profile.Repository;
                     var collapsed = settings.CollapsedStoreProfiles.Contains(key, StringComparer.OrdinalIgnoreCase);
-                    // Android expands repositories with up to four feeds by default;
-                    // when collapsed it still leaves the first three entries visible.
                     var showAll = !collapsed && (profile.Feeds.Count <= 4 || settings.ExpandedStoreProfiles.Contains(key, StringComparer.OrdinalIgnoreCase));
                     var feeds = profile.Feeds.Take(showAll ? profile.Feeds.Count : Math.Min(3, profile.Feeds.Count)).ToArray();
                     var repoStack = new StackPanel { Spacing = 9 };
@@ -2395,7 +2363,6 @@ public sealed partial class MainWindow : Window
             _pageHost.Children.Add(SettingsLink("Журнал и диагностика", "Уровень логирования, хранение и просмотр журналов", Nx.Icons.FolderOpen, "logs"));
             _pageHost.Children.Add(SectionTitle("РЕЗЕРВНАЯ КОПИЯ"));
             _pageHost.Children.Add(SettingsLink("Резервная копия", "Экспорт и восстановление профилей и подписок", Nx.Icons.Lock, "backup"));
-            // Системные страницы остаются отдельными, поскольку аналога Android API в Windows нет.
             _pageHost.Children.Add(SectionTitle("СИСТЕМА WINDOWS"));
             _pageHost.Children.Add(SettingsLink("Защита Windows", "WFP Kill Switch и блокировка трафика вне VPN", Nx.Icons.Shield, "security"));
             _pageHost.Children.Add(SettingsLink("Разрешения Windows", "Права администратора, ядро и системные компоненты", Nx.Icons.Shield, "permissions"));
@@ -3237,7 +3204,6 @@ public sealed partial class MainWindow : Window
             FontFamily = new FontFamily("Consolas"),
             Background = Brush(SurfaceHigh), Foreground = Brush(Ink), BorderBrush = Brush(Line), BorderThickness = new Thickness(1)
         };
-        // В Avalonia прокрутка TextBox задаётся attached properties ScrollViewer, а не WPF-свойствами TextBox.
         ScrollViewer.SetVerticalScrollBarVisibility(appLog, ScrollBarVisibility.Auto);
         ScrollViewer.SetHorizontalScrollBarVisibility(appLog, ScrollBarVisibility.Auto);
         stack.Children.Add(SectionTitle("ЖУРНАЛ СОБЫТИЙ ПРИЛОЖЕНИЯ"));
@@ -3718,7 +3684,6 @@ public sealed partial class MainWindow : Window
 
     private bool IsNodeAvailable(NodeProfile node)
     {
-        // Android associates subscription nodes both by subscriptionId and by subscription.nodeIds.
         var source = _snapshot.Subscriptions.FirstOrDefault(sub => sub.Id == node.SubscriptionId)
             ?? _snapshot.Subscriptions.FirstOrDefault(sub => sub.NodeIds.Contains(node.Id, StringComparer.Ordinal));
         return source is null || source.Enabled;
@@ -3730,8 +3695,6 @@ public sealed partial class MainWindow : Window
     {
         var activeNodes = GetActiveNodes();
         if (activeNodes.Count == 0) return null;
-        // Keep the Android behavior: when "connect to last used" is enabled, do not
-        // silently substitute the first profile if the saved selection is missing.
         return _snapshot.Settings.ConnectToLastUsed
             ? activeNodes.FirstOrDefault(n => n.Id == _snapshot.SelectedNodeId)
             : activeNodes[0];
@@ -4105,7 +4068,6 @@ public sealed partial class MainWindow : Window
                 changed = true;
             }
 
-            // Match Android's imported title while preserving any name the user has edited.
             if (string.Equals(subscription.Name, match.Feed.Title, StringComparison.OrdinalIgnoreCase))
             {
                 subscription.Name = $"{match.Profile.Owner} · {match.Feed.Title}";
@@ -4274,7 +4236,6 @@ public sealed partial class MainWindow : Window
                 }
                 catch (Exception ex)
                 {
-                    // Avoid retrying a broken URL every minute; next attempt is in 30 minutes.
                     _subscriptionRetryAfter[sub.Id] = now.AddMinutes(30);
                     _messageLine.Text = $"Не удалось обновить {sub.Name}: {ex.Message}";
                 }
@@ -4426,7 +4387,6 @@ public sealed partial class MainWindow : Window
 
     private async Task OpenServerManagementAsync()
     {
-        // Пункты повторяют меню Android; никаких демонстрационных данных здесь не создаётся.
         var action = await ChooseAsync("Управление серверами", [
             "Перезапуск службы",
             "Удалить все конфигурации",
@@ -4842,7 +4802,6 @@ public sealed partial class MainWindow : Window
 
         try
         {
-            // Сначала исключаем конфигурации, которые текущий sing-box не может собрать.
             foreach (var node in candidates)
             {
                 try
@@ -4861,8 +4820,6 @@ public sealed partial class MainWindow : Window
             if (compatible.Count == 0)
                 throw new InvalidOperationException("Нет активных профилей, совместимых с текущим ядром sing-box. Подробности указаны в результатах серверов.");
 
-            // Как и в Android, ранее измеренная доступность узла задаёт порядок кандидатов,
-            // но окончательный выбор делается по реальному HTTPS-ответу через запущенный VPN.
             var prioritized = compatible
                 .Select((node, index) => (Node: node, Index: index))
                 .OrderBy(item => item.Node.LastLatencyMs ?? long.MaxValue)
@@ -4911,8 +4868,6 @@ public sealed partial class MainWindow : Window
                     }
                 }
 
-                // Поведение Android: достаточно первой группы, в которой найден рабочий VPN;
-                // внутри неё побеждает минимальная HTTPS-задержка через туннель.
                 if (batchSuccesses.Count > 0)
                 {
                     var best = batchSuccesses.OrderBy(item => item.Milliseconds).First();
@@ -4926,7 +4881,6 @@ public sealed partial class MainWindow : Window
             if (selected is null)
                 throw new InvalidOperationException("Не найден рабочий сервер: ни один кандидат не ответил на HTTPS-проверку через VPN.");
 
-            // Повторно запускаем победителя уже с настоящими настройками маршрутизации пользователя.
             await _engine.ConnectAsync(selected, originalSettings);
             if (_engine.Status.State != TunnelState.Running)
                 throw new InvalidOperationException("Победивший сервер не удалось повторно подключить: " + _engine.Status.Message);
@@ -5418,7 +5372,6 @@ public sealed partial class MainWindow : Window
         {
             var activeAdapters = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up).ToList();
-            // Wi-Fi has precedence when both radio interfaces are active.
             if (activeAdapters.Any(adapter => adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211))
                 return "wifi";
             if (activeAdapters.Any(adapter =>
@@ -5561,10 +5514,6 @@ public sealed partial class MainWindow : Window
 
     private static Control ActionButton(string text, Func<Task> onClick, bool primary, bool compact = false)
     {
-        // Важно: не передавать лямбду напрямую в перегруженный ActionButton.
-        // Expression-lambda с Task мог снова выбрать Func<Task>-перегрузку и вызвать
-        // бесконечную рекурсию до StackOverflowException. Явный Action гарантирует
-        // переход в синхронную перегрузку.
         Action clickHandler = () => _ = ExecuteActionSafelyAsync(text, onClick);
         return ActionButton(text, clickHandler, primary, compact);
     }
@@ -5577,8 +5526,6 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            // Асинхронные обработчики кнопок не должны превращаться в необработанные
-            // fire-and-forget исключения. Полный стек остаётся в startup.log.
             StartupLog.Write($"Ошибка выполнения действия «{actionName}».", ex);
         }
     }

@@ -1,5 +1,4 @@
-﻿// Explicit default .NET namespaces; kept controlled because the app combines WPF and WinForms tray APIs.
-global using System;
+﻿global using System;
 global using System.Collections.Generic;
 global using System.IO;
 global using System.Linq;

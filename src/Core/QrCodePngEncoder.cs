@@ -35,7 +35,7 @@ public static class QrCodePngEncoder
         for (var y = 0; y < height; y++)
         {
             var row = y * (rowBytes + 1);
-            raw[row] = 0; // PNG filter: None
+            raw[row] = 0; 
             for (var x = 0; x < width; x++)
             {
                 var value = matrix[x, y] ? (byte)0 : (byte)255;
@@ -59,8 +59,8 @@ public static class QrCodePngEncoder
         var ihdr = new byte[13];
         BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(0, 4), width);
         BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4, 4), height);
-        ihdr[8] = 8; // bit depth
-        ihdr[9] = 2; // truecolour RGB
+        ihdr[8] = 8; 
+        ihdr[9] = 2; 
         ihdr[10] = 0;
         ihdr[11] = 0;
         ihdr[12] = 0;

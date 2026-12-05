@@ -20,8 +20,6 @@ public static class QrImageDecoder
             (long)size.Width * size.Height > 20_000_000)
             throw new InvalidDataException("Недопустимый размер изображения QR-кода (максимум 20 Мп).");
 
-        // Bitmap in Avalonia 12 is immutable and doesn't expose Lock(). CopyPixels is
-        // the supported API for reading decoded bitmap data.
         var pixelFormat = bitmap.Format;
         if (pixelFormat != PixelFormat.Bgra8888 && pixelFormat != PixelFormat.Rgba8888)
             throw new NotSupportedException(

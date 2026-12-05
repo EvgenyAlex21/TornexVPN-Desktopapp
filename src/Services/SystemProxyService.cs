@@ -57,7 +57,6 @@ public static class SystemProxyService
             Refresh();
         }
         finally { CryptographicOperations.ZeroMemory(json); CryptographicOperations.ZeroMemory(protectedBytes); }
-        // Keep the DPAPI backup if restoration throws; it is needed for recovery on the next launch.
         File.Delete(AppPaths.ProxyBackupFile);
     }
 

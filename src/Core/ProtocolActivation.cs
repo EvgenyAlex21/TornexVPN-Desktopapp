@@ -108,8 +108,6 @@ public sealed record ProtocolActivation(string? ImportText, string? ControlActio
         }
         catch (DecoderFallbackException)
         {
-            // Android's String(Charsets.UTF_8) replaces malformed sequences rather than
-            // throwing. For a failed UTF-8 decode, keep only recognized raw profile/JSON URLs.
             return IsRawImportPayload(encoded) ? encoded : null;
         }
     }
@@ -126,8 +124,6 @@ public sealed record ProtocolActivation(string? ImportText, string? ControlActio
     }
 
 
-    // Android reads the complete encodedPath, not just one Uri path segment. A standard
-    // Base64 payload may contain '/' and therefore span multiple URI segments.
     private static string? EncodedPathRemainder(Uri uri)
     {
         var path = uri.GetComponents(UriComponents.Path, UriFormat.UriEscaped);

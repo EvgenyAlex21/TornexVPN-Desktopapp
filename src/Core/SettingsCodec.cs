@@ -159,7 +159,6 @@ public static class SettingsCodec
         B("keepScreenOnWhileConnected", s => s.KeepScreenOnWhileConnected, (s, v) => s.KeepScreenOnWhileConnected = v, false),
         new("logRetentionHours", (s, j) => j["logRetentionHours"] = s.LogRetentionHours,
             (s, j) => { var v = Int(j, "logRetentionHours", 168); s.LogRetentionHours = v is 0 or 1 or 6 or 24 or 168 ? v : 168; }),
-        // Windows-расширения
         L("windowsDirectIpCidrs", s => s.DirectIpCidrs, (s, v) => s.DirectIpCidrs = v, 200),
         L("windowsBlockedIpCidrs", s => s.BlockedIpCidrs, (s, v) => s.BlockedIpCidrs = v, 200),
         L("windowsDirectProcessNames", s => s.DirectProcessNames, (s, v) => s.DirectProcessNames = v, 200),
@@ -202,7 +201,6 @@ public static class SettingsCodec
         var settings = new AppSettings { AdditionalAndroidSettings = (JsonObject)json.DeepClone() };
         foreach (var field in Fields) field.Read(settings, json);
 
-        // Android: serverSortOrder="default" + pingResultSortOrder="name" → "name"
         if (settings.ServerSortOrder == "default" && settings.PingResultSortOrder == "name") settings.ServerSortOrder = "name";
 
         if (json["routeRules"] is JsonArray rules)

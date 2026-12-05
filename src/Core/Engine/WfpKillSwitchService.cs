@@ -80,7 +80,6 @@ public sealed class WfpKillSwitchService : IDisposable
         }
         catch
         {
-            // Do not leave a newly-created block-all policy behind if its allow-list failed.
             if (openedNow) CloseSession();
             throw;
         }
@@ -109,8 +108,6 @@ public sealed class WfpKillSwitchService : IDisposable
                             var replacementFilterIds = new List<ulong>(4);
                             InTransaction(() =>
                             {
-                                // Remove any stale TUN-interface exception when sing-box recreates
-                                // the adapter and Windows assigns it a new LUID.
                                 foreach (var oldFilterId in _tunInterfaceFilterIds)
                                     Check(FwpmFilterDeleteById0(_engine, oldFilterId), "FwpmFilterDeleteById0 (stale TUN interface)");
                                 replacementFilterIds.Add(AddInterfacePermit(LayerOutboundTransportV4, luid));
@@ -252,8 +249,6 @@ public sealed class WfpKillSwitchService : IDisposable
 
     private async Task<List<Endpoint>> ResolveAllowedEndpointsWithScopedDnsAsync(NodeProfile profile, AppSettings settings, CancellationToken ct)
     {
-        // Serialize resolution windows so one operation cannot remove another operation's
-        // temporary DNS permits. If WFP is not active yet, normal Windows DNS works as usual.
         await _dnsResolutionSync.WaitAsync(ct).ConfigureAwait(false);
         var temporaryDnsFilterIds = new List<ulong>();
         try
@@ -331,16 +326,11 @@ public sealed class WfpKillSwitchService : IDisposable
             var configText = SingBoxConfigFactory.Build(profile, settings);
             var root = JsonNode.Parse(configText) as JsonObject
                 ?? throw new FormatException("Не удалось построить конфигурацию для WFP Kill Switch.");
-            // Only proxy outbounds and WireGuard endpoints are VPN server destinations.
-            // Do not scan the whole config: DNS server objects also have server/server_port
-            // properties and must never become permanent direct-connect exceptions.
             CollectEndpoints(root["outbounds"], candidates);
             CollectEndpoints(root["endpoints"], candidates);
         }
         else if (profile.Protocol.Equals("WireGuard", StringComparison.OrdinalIgnoreCase))
         {
-            // WireGuard .conf profiles may not populate NodeProfile.Host/Port;
-            // the standard builder resolves endpoints[].peers[].address/port.
             var configText = SingBoxConfigFactory.Build(profile, settings);
             if (JsonNode.Parse(configText) is JsonObject root)
             {
@@ -363,21 +353,14 @@ public sealed class WfpKillSwitchService : IDisposable
             }
             foreach (var address in addresses.Where(x => x.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6))
             {
-                // sing-box outbounds may use either TCP or UDP depending on transport/relay mode.
                 result.Add(new Endpoint(address, port, 6));
                 result.Add(new Endpoint(address, port, 17));
                 resolvedVpnEndpoints++;
             }
         }
 
-        // sing-box uses this direct TLS resolver to bootstrap the remote DNS and resolve
-        // the profile server before its proxy connection is established.
         if (IPAddress.TryParse(settings.BootstrapDnsAddress, out var bootstrap))
             result.Add(new Endpoint(bootstrap, 853, 6));
-
-        // System DNS resolvers are deliberately NOT added to the persistent WFP allow-list.
-        // A short-lived resolver exception is installed only while resolving a VPN hostname
-        // (see ResolveAllowedEndpointsWithScopedDnsAsync) and is removed immediately after.
 
         if (resolvedVpnEndpoints == 0)
             throw new InvalidOperationException("Не удалось определить IP/порт VPN-сервера. WFP Kill Switch не включён, чтобы не оставить клиент без разрешённого VPN-маршрута.");
@@ -440,9 +423,6 @@ public sealed class WfpKillSwitchService : IDisposable
                 AddLoopbackPermit(LayerOutboundTransportV6);
                 AddLoopbackPermit(LayerOutboundIpPacketV4);
                 AddLoopbackPermit(LayerOutboundIpPacketV6);
-                // IPv6 Neighbor Discovery / DHCPv6 use link-local multicast. Both outbound
-                // transport and packet layers must permit this scope; otherwise the transport
-                // block filter would stop UDP DHCPv6 before the packet-layer exception applies.
                 AddFilter(LayerOutboundTransportV6, "Permit DHCPv6 UDP control traffic", ActionPermit, PermitWeight,
                     [V6Condition(ConditionRemoteAddress, IPAddress.Parse("ff02::"), 16), UInt16Condition(ConditionRemotePort, 547), UInt8Condition(ConditionIpProtocol, 17)]);
                 AddFilter(LayerOutboundIpPacketV6, "Permit IPv6 link-local multicast control traffic", ActionPermit, PermitWeight,
@@ -537,8 +517,6 @@ public sealed class WfpKillSwitchService : IDisposable
             AddFilter(transportLayer, $"Permit VPN endpoint {endpoint.Address}:{endpoint.Port}/{endpoint.Protocol}", ActionPermit, PermitWeight,
             [addressCondition, UInt16Condition(ConditionRemotePort, endpoint.Port), UInt8Condition(ConditionIpProtocol, endpoint.Protocol)])
         };
-        // IP-packet layers do not expose IP_REMOTE_PORT/IP_PROTOCOL. Permit only the exact
-        // remote IP here; the transport layer above still constrains TCP/UDP by port/protocol.
         ids.Add(AddFilter(packetLayer, $"Permit VPN packet endpoint {endpoint.Address}", ActionPermit, PermitWeight,
             [ipv4 ? V4Condition(ConditionRemoteAddress, endpoint.Address) : V6Condition(ConditionRemoteAddress, endpoint.Address)]));
         return ids;
@@ -703,9 +681,6 @@ public sealed class WfpKillSwitchService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        // Keep the semaphore alive: short-lived probe leases may be disposed by a
-        // background task while the main window is shutting down. CloseSession clears
-        // their state and later lease disposal becomes a harmless no-op.
         try { _sync.Wait(); CloseSession(); }
         finally { _sync.Release(); }
     }

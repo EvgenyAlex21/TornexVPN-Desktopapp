@@ -125,8 +125,6 @@ public sealed class TrafficHistoryStore
             }
         }
         Normalize(_cache);
-        // Recover records left open by a previous process once, on first disk load.
-        // Subsequent calls reuse the cache and therefore do not close the live session.
         var interruptedAt = _cache.Samples.LastOrDefault()?.At ?? DateTimeOffset.UtcNow;
         var recovered = false;
         foreach (var open in _cache.Sessions.Where(x => x.EndedAt is null))

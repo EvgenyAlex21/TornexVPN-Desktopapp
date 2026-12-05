@@ -130,8 +130,8 @@ public sealed class RemoteRuleSetProfile
     public string Name { get; set; } = "Remote rule set";
     public string Tag { get; set; } = "remote-rules";
     public string Url { get; set; } = string.Empty;
-    public string Format { get; set; } = "binary"; // binary (.srs) or source JSON
-    public string Outbound { get; set; } = "proxy"; // proxy, direct, block
+    public string Format { get; set; } = "binary"; 
+    public string Outbound { get; set; } = "proxy"; 
     public bool Enabled { get; set; } = true;
     public int UpdateIntervalHours { get; set; } = 24;
     public DateTimeOffset? LastUpdatedAt { get; set; }

@@ -84,8 +84,6 @@ public static class SingBoxUdpProbe
             if (!response.IsSuccessStatusCode)
                 throw new HttpRequestException($"HTTPS-проверка через UDP-профиль вернула HTTP {(int)response.StatusCode}.");
 
-            // Consume a bounded amount of response data so a successful handshake/header
-            // alone is not mistaken for a working UDP tunnel data path.
             await using (var body = await response.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false))
             {
                 var buffer = new byte[4096];
@@ -130,9 +128,6 @@ public static class SingBoxUdpProbe
 
     private static void ReplaceTunWithProbeSocks(JsonObject config, int socksPort, string temporaryDirectory)
     {
-        // Probe runs beside the normal client. Replace every configured inbound, not only
-        // TUN: local SOCKS/HTTP and imported Xray inbounds could otherwise bind occupied ports.
-        // Any route rules targeting an old inbound are redirected to the temporary probe inlet.
         var inboundTags = (config["inbounds"] as JsonArray)?.OfType<JsonObject>()
             .Select(x => (string?)x["tag"]).OfType<string>()
             .Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.Ordinal)

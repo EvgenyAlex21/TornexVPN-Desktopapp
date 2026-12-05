@@ -345,8 +345,7 @@ public sealed class VpnEngine : IDisposable
 
     private static bool TrySendConsoleBreak(int processId)
     {
-        // sing-box needs a console control event to clean up its TUN/Wintun resources.
-        // The helper console is created hidden (not CREATE_NO_WINDOW) so Ctrl+Break can be delivered.
+
         if (!AttachConsole((uint)processId)) return false;
         try
         {

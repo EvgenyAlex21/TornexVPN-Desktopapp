@@ -37,8 +37,6 @@ public static class SubscriptionBackgroundRefreshRunner
             }
 
             var store = new SecureProfileStore();
-            // LoadAsync is intentionally read-only when the DPAPI key is absent. Never create
-            // a replacement key for an existing vault from a background worker.
             var snapshot = await store.LoadAsync(cancellationToken);
             if (!snapshot.Settings.AutoRefreshSubscriptions)
             {
@@ -67,8 +65,6 @@ public static class SubscriptionBackgroundRefreshRunner
                     if (fetched.Profiles.Count == 0)
                         throw new InvalidOperationException("Подписка вернула пустой список профилей; старые серверы сохранены.");
 
-                    // Reload immediately before applying the response so user edits made
-                    // while the HTTP request was in flight are not overwritten.
                     if (IsGuiClientRunning())
                     {
                         StartupLog.Write("Фоновое обновление остановлено: Tornex был открыт во время загрузки подписки.");
@@ -91,8 +87,6 @@ public static class SubscriptionBackgroundRefreshRunner
                 }
                 catch (Exception ex)
                 {
-                    // The next Task Scheduler tick retries; an unchanged UpdatedAt is kept,
-                    // so failed/empty responses never replace the last known working node list.
                     StartupLog.Write($"Не удалось фоново обновить подписку '{subscription.Name}'. Следующая проверка будет выполнена по расписанию.", ex);
                 }
             }

@@ -78,7 +78,7 @@ public partial class MainWindow : Window
         new("Подписание и распространение release", "В текущей среде нет твоего сертификата издателя, поэтому скрипт подписи готов, но готовый EXE/Setup не может быть выдан за подписанный.")
     ];
 
-    private const int ReleaseScopeTaskCount = 8; // source implementation scope; QA and publisher credentials are external gates.
+    private const int ReleaseScopeTaskCount = 8; 
     public int ReleaseProgress => (int)Math.Round(Math.Min(ImplementedItems.Count, ReleaseScopeTaskCount) * 100d / ReleaseScopeTaskCount);
     public string ReleaseProgressText => $"{ReleaseProgress}%";
 
@@ -140,8 +140,6 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             StartupDiagnostics.WriteException("MainWindow initialization", ex);
-            // Do not Close() an unshown Window from its constructor. Let App.OnStartup
-            // display the fatal error and log path instead of trying to Show a closed window.
             throw;
         }
     }
@@ -269,12 +267,12 @@ public partial class MainWindow : Window
             }
             _activeNode = node;
             if (settings.KillSwitchEnabled)
-                WfpKillSwitchService.Enable(); // Pre-tunnel lock: physical egress remains blocked while the TUN adapter is being created.
+                WfpKillSwitchService.Enable(); 
             if (settings.EnableSystemProxy) SystemProxyService.Enable(settings.MixedProxyPort);
             else SystemProxyService.Restore();
             await _engine.StartAsync(node, settings);
             if (settings.KillSwitchEnabled)
-                WfpKillSwitchService.Enable(settings.TunIPv4); // Permit application flows only when WFP selects the TUN next-hop.
+                WfpKillSwitchService.Enable(settings.TunIPv4); 
             UpdateConnectionUi(true, node);
             FooterStatus.Text = "Ядро запущено; сквозная проверка трафика не выполнялась.";
         }
@@ -891,7 +889,6 @@ public partial class MainWindow : Window
         try
         {
             var settings = ReadSettingsFromUi();
-            // Validate and canonicalize domain lists before storing them.
             _ = SingBoxConfigBuilder.NormalizeDomainList(settings.DirectDomains);
             _ = SingBoxConfigBuilder.NormalizeDomainList(settings.ProxyDomains);
             _ = SingBoxConfigBuilder.NormalizeDomainList(settings.BlockedDomains);
@@ -1198,7 +1195,6 @@ public partial class MainWindow : Window
     {
         if (!_snapshot.Settings.MinimizeToTray) return;
         ConfigureTrayIcon();
-        // If Windows has no available notification area, keep the regular window/taskbar path usable.
         if (_trayIcon is null || !_trayIcon.Visible) return;
         Hide();
         FooterStatus.Text = "Tornex продолжает работать в системном трее.";
@@ -1396,7 +1392,7 @@ public partial class MainWindow : Window
                     await _engine.StartAsync(node, settings);
                     started = true;
                     if (settings.KillSwitchEnabled) WfpKillSwitchService.Enable(settings.TunIPv4);
-                    await Task.Delay(900); // Give the virtual route and DNS hijack time to settle.
+                    await Task.Delay(900); 
                     var tunnelCheck = await _tunnelDiagnostics.CheckAsync();
                     var rtt = (int)Math.Clamp(tunnelCheck.ElapsedMilliseconds, 1, int.MaxValue);
                     node.SetVpnRttResult(rtt);

@@ -51,7 +51,6 @@ public sealed class SubscriptionProfile
     public bool SendHwidCookie { get; set; }
     public bool KeepExpanded { get; set; }
     public int? CustomRefreshIntervalMinutes { get; set; }
-    // Preserve Android subscription metadata not yet represented by the Windows UI.
     public JsonObject? AdditionalAndroidFields { get; set; }
 }
 
@@ -96,12 +95,9 @@ public sealed class AppSettings
     public string ServerSortOrder { get; set; } = "default";
     public string ServerProtocolFilter { get; set; } = "all";
     public string ServerPingFilter { get; set; } = "all";
-    // UI preferences mirrored from Android SharedPreferences (store section/list expansion).
     public bool StorePaidSection { get; set; }
     public List<string> ExpandedStoreProfiles { get; set; } = [];
     public List<string> CollapsedStoreProfiles { get; set; } = [];
-    // Persistent desktop UI state. These values live in the encrypted vault so page,
-    // filters, subscription expansion and scroll positions survive navigation/restarts.
     public List<string> CollapsedSubscriptionIds { get; set; } = [];
     public string WindowsLastVisitedPage { get; set; } = "home";
     public string WindowsLastSettingsSection { get; set; } = "overview";
@@ -179,7 +175,6 @@ public sealed class AppSettings
     public bool KeepScreenOnWhileConnected { get; set; }
     public int LogRetentionHours { get; set; } = 168;
 
-    // Windows-специфичные расширения (Android эти ключи игнорирует).
     public List<string> DirectIpCidrs { get; set; } = [];
     public List<string> BlockedIpCidrs { get; set; } = [];
     public List<string> DirectProcessNames { get; set; } = [];

@@ -9,8 +9,6 @@ public partial class App : Application
 {
     static App()
     {
-        // Static constructor runs before generated App.InitializeComponent(),
-        // so resource/BAML startup failures are also recorded by AppDomain.
         StartupDiagnostics.Initialize();
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {

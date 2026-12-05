@@ -160,8 +160,6 @@ public static class XrayConfigConverter
                 }
             }
         }
-        // Xray inbounds are client-side listeners, not server connectivity. Tornex uses its
-        // own TUN and optional local listeners; validated Xray listeners are not imported.
         return true;
     }
 
@@ -238,8 +236,6 @@ public static class XrayConfigConverter
                     if (!skipFallback && xrayServers.Count > 1)
                         throw new NotSupportedException($"Xray DNS.servers[{index}] с domains должен иметь skipFallback=true, если в списке несколько серверов. Иначе Xray fallback-порядок нельзя точно воспроизвести.");
                 }
-                // sing-box has one final DNS server. Xray's ordered fallback chain for
-                // multiple unscoped servers cannot be represented by that single final.
                 if (!hasDomains || !skipFallback)
                 {
                     fallbackResolverCount++;
@@ -311,8 +307,6 @@ public static class XrayConfigConverter
         }
 
         if (servers.Count == 0) return DefaultDns(proxyTag);
-        // If a profile defines only hosts records, keep a real system DNS fallback for
-        // names not present in the hosts table instead of making that table final.
         var hasNetworkUpstream = servers.OfType<JsonObject>().Any(x => (string?)x["type"] is not "hosts" and not "fakeip");
         if (!hasNetworkUpstream)
         {
@@ -767,9 +761,6 @@ public static class XrayConfigConverter
             if (!baseMatcher.Any() && dimensions.Count == 0)
                 throw new FormatException($"Xray routing.rules[{index}] не содержит условий, которые можно перенести.");
 
-            // Xray's values inside each domain/ip/port field are ORed. sing-box splits
-            // some of those into distinct keys that are ANDed, so expand alternatives
-            // into separate ordered rules to preserve the source matching semantics.
             var expanded = new List<JsonObject> { (JsonObject)baseMatcher.DeepClone() };
             foreach (var alternatives in dimensions)
             {

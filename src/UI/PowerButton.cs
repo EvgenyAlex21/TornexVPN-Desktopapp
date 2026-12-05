@@ -60,7 +60,6 @@ internal sealed class PowerButton : Control
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
-        // Анимация нужна только при «живом» состоянии; в покое достаточно одного кадра.
         if (Connected || Starting || _accent != _target) _timer.Start();
     }
 
@@ -114,7 +113,6 @@ internal sealed class PowerButton : Control
         var spin = elapsed % 1100.0 / 1100.0 * 360.0;
         var live = Connected || Starting;
 
-        // Радиальное свечение
         var glow = new RadialGradientBrush
         {
             Center = new RelativePoint(0.5, 0.5, RelativeUnit.Relative),
@@ -125,7 +123,6 @@ internal sealed class PowerButton : Control
         };
         context.DrawEllipse(glow, null, c, r, r);
 
-        // Два пульсирующих кольца
         if (live)
         {
             for (var i = 0; i < 2; i++)
@@ -136,10 +133,8 @@ internal sealed class PowerButton : Control
             }
         }
 
-        // Тонкое кольцо
         context.DrawEllipse(null, new Pen(Nx.B(Nx.A(_accent, 0.22)), 1.5), c, r * 0.62, r * 0.62);
 
-        // Вращающаяся дуга (подключение)
         if (Starting)
         {
             var arcRadius = r * 0.62;
@@ -156,7 +151,6 @@ internal sealed class PowerButton : Control
             context.DrawGeometry(null, new Pen(Nx.B(_accent), 4, lineCap: PenLineCap.Round), geometry);
         }
 
-        // Основной круг с градиентом accent → accent 72%
         var inner = InnerRadius;
         var fill = new LinearGradientBrush
         {
@@ -166,7 +160,6 @@ internal sealed class PowerButton : Control
         };
         context.DrawEllipse(fill, null, c, inner, inner);
 
-        // Иконка питания (58 / 44)
         var iconSize = Compact ? 44.0 : 58.0;
         var scale = iconSize / 24.0;
         var matrix = Matrix.CreateScale(scale, scale) * Matrix.CreateTranslation(c.X - iconSize / 2, c.Y - iconSize / 2);

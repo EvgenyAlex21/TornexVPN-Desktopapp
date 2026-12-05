@@ -135,15 +135,12 @@ public static class ProfileImporter
         var host = Pick(first?.Str("server"), vnext?.Str("address"), servers?.Str("address"));
         var port = new[] { first?.Int("server_port") ?? 0, vnext?.Int("port") ?? 0, servers?.Int("port") ?? 0 }.FirstOrDefault(p => p > 0);
         var name = Pick(json.Str("remarks"), json.Str("name"), first?.Str("tag"), fallbackName);
-        // Для sing-box endpoints (WireGuard и др.) адрес берём из первой пары.
         if (host.Length == 0 && json.Arr("endpoints").Objects().FirstOrDefault() is { } endpoint)
         {
             var peer = endpoint.Arr("peers").Objects().FirstOrDefault();
             host = peer?.Str("address") ?? "";
             port = peer?.Int("port") ?? 0;
         }
-        // remarks/name are UI metadata, not sing-box schema properties. They are used
-        // to label the profile but must not be sent to sing-box as unknown root fields.
         var rawConfig = (JsonObject)json.DeepClone();
         rawConfig.Remove("remarks");
         rawConfig.Remove("name");
@@ -164,7 +161,6 @@ public static class ProfileImporter
         if (!SupportedSchemes.Contains(scheme))
             throw new FormatException($"Неподдерживаемый тип ссылки: {(scheme.Length == 0 ? "неизвестно" : scheme)}");
         var node = scheme == "vmess" ? ParseVmess(link) : ParseUriLink(link, scheme);
-        // Полная проверка ссылки теми же правилами, что при подключении (TLS, Reality, транспорты и т.д.).
         ValidateLink(node);
         return node;
     }

@@ -15,10 +15,7 @@ public sealed class SecureProfileStore
 {
     private static readonly byte[] Magic = "TNXVAULT1"u8.ToArray();
     private static readonly byte[] Aad = "TornexVPN/Windows/Vault/v1"u8.ToArray();
-    // Exact Android EncryptedBackup header: NXBK001\0 + big-endian PBKDF2 rounds + salt + IV.
     private static readonly byte[] BackupMagic = [0x4E, 0x58, 0x42, 0x4B, 0x30, 0x30, 0x31, 0x00];
-    // Legacy v2.1.0 stored the complete JSON snapshot as a raw DPAPI blob.
-    // This is the documented DPAPI provider GUID header emitted by CryptProtectData.
     private static readonly byte[] LegacyDpapiMagic = [
         0x01, 0x00, 0x00, 0x00, 0xD0, 0x8C, 0x9D, 0xDF,
         0x01, 0x15, 0xD1, 0x11, 0x8C, 0x7A, 0x00, 0xC0,
@@ -60,9 +57,6 @@ public sealed class SecureProfileStore
             var blob = await File.ReadAllBytesAsync(VaultPath, cancellationToken);
             if (!File.Exists(KeyPath))
             {
-                // Previous Windows releases protected the entire JSON vault directly with
-                // DPAPI (no separate key file). Migrate only when the exact legacy DPAPI
-                // signature is present and the current Windows user can successfully decrypt it.
                 if (IsLegacyDpapiBlob(blob))
                 {
                     var legacySnapshot = TryDeserializeLegacyDpapiVault(blob);
@@ -179,8 +173,6 @@ public sealed class SecureProfileStore
             if (TryGetProperty(oldSettings, "TunIPv6", out var ipv6) && ipv6.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(ipv6.GetString()))
                 snapshot.Settings.TunIpv6Cidr = ipv6.GetString()!;
 
-            // Retain legacy Windows-only settings that do not have a safe direct equivalent
-            // in the current UI/model (for example old Kill Switch and updater metadata).
             var mappedLegacy = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 "AutoUpdateSubscriptions", "SubscriptionUpdateIntervalHours", "DnsProvider", "TunIPv4", "TunIPv6"
@@ -334,8 +326,6 @@ public sealed class SecureProfileStore
         var iterations = BinaryPrimitives.ReadInt32BigEndian(blob.AsSpan(8, 4));
         if (iterations is < BackupMinIterations or > BackupMaxIterations)
             throw new CryptographicException("Параметры шифрования резервной копии не поддерживаются.");
-        // Materialize the authenticated header and payload slices as byte arrays. This
-        // keeps ref-struct spans out of this async method across the restore await.
         var header = blob.AsSpan(0, BackupHeaderLength).ToArray();
         var salt = blob.AsSpan(12, 16).ToArray();
         var nonce = blob.AsSpan(28, 12).ToArray();
@@ -382,7 +372,6 @@ public sealed class SecureProfileStore
         finally { _gate.Release(); }
     }
 
-    // Caller must hold _gate. Used by explicit backup restore and legacy DPAPI migration.
     private async Task RestoreSnapshotUnderLockAsync(AppSnapshot snapshot, CancellationToken cancellationToken)
     {
         var transaction = Path.Combine(DataDirectory, "restore.in-progress");
@@ -415,7 +404,6 @@ public sealed class SecureProfileStore
             if (File.Exists(VaultPath)) File.Copy(VaultPath, vaultOld, overwrite: true);
             await File.WriteAllBytesAsync(keyNew, ProtectKey(dataKey), cancellationToken);
             await File.WriteAllBytesAsync(vaultNew, blob, cancellationToken);
-            // Marker is written only after a complete rollback copy and both staged files exist.
             await File.WriteAllTextAsync(transaction, "restore", cancellationToken);
 
             File.Move(keyNew, KeyPath, overwrite: true);

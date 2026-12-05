@@ -55,8 +55,6 @@ public static class XrayCoreConfigBuilder
         else root = BuildFromShareLink(profile.RawConfig);
 
         root["log"] ??= new JsonObject { ["loglevel"] = "warning" };
-        // Never preserve inbound listeners from an imported Xray document. A client profile
-        // must not accidentally expose a server port (e.g. 0.0.0.0:443) on the user's PC.
         root["inbounds"] = new JsonArray(new JsonObject
         {
             ["tag"] = "tornex-socks",
@@ -137,7 +135,6 @@ public static class XrayCoreConfigBuilder
         var normalizedNetwork = network.Equals("splithttp", StringComparison.OrdinalIgnoreCase) ? "xhttp"
             : network.Equals("kcp", StringComparison.OrdinalIgnoreCase) || network.Equals("mkcp", StringComparison.OrdinalIgnoreCase) ? "mkcp"
             : network.ToLowerInvariant();
-        // Xray's current schema calls this field `method`; `network` is a legacy alias.
         var stream = new JsonObject { ["method"] = normalizedNetwork };
         var security = query.GetValueOrDefault("security") ?? "none";
         if (security.Equals("tls", StringComparison.OrdinalIgnoreCase))

@@ -34,9 +34,7 @@ public static class RoutingPolicyCompiler
         var effective = EffectiveRouteRules(settings);
         var rules = new JsonArray();
 
-        // Windows: перехват DNS в TUN выполняется правилом (у Android-форка для этого есть dns_mode=hijack).
         rules.Add(new JsonObject().Put("port", new JsonArray(53)).Put("action", "hijack-dns"));
-        // Явная блокировка UDP применяется после перехвата DNS, чтобы не нарушать обработку DNS-запросов.
         if (settings.BlockUdpTraffic)
             rules.Add(new JsonObject().Put("network", J.ArrOf("udp")).Put("action", "reject"));
 
@@ -81,7 +79,6 @@ public static class RoutingPolicyCompiler
             rules.Add(matcher);
         }
 
-        // Windows-аналог Android include_package/exclude_package.
         var effectiveFinal = finalOutbound;
         if (processes.Count > 0 && mode != ModeAll)
         {
