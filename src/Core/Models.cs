@@ -107,7 +107,7 @@ public sealed class AppSettings
     public bool AutoRefreshOnLaunch { get; set; }
     public int SubscriptionRefreshIntervalMinutes { get; set; } = 1440;
     public bool NotifyOnSubscriptionUpdate { get; set; }
-    public string SubscriptionUserAgent { get; set; } = "TornexVPN/1.1.1 Windows";
+    public string SubscriptionUserAgent { get; set; } = "TornexVPN/1.0.0 Windows";
     /// <summary>Android: subscriptionRequestTimeoutSeconds.</summary>
     public int SubscriptionTimeoutSeconds { get; set; } = 15;
     public bool SendHwidInCookie { get; set; }

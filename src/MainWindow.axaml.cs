@@ -2833,7 +2833,7 @@ public sealed partial class MainWindow : Window
         subscriptions.Children.Add(SettingToggle("Разрешать небезопасные TLS-сертификаты", "Отключает проверку сертификатов при загрузке подписок. Используйте только для доверенного источника.", settings.AllowInsecureSubscriptionCertificates, async v => { settings.AllowInsecureSubscriptionCertificates = v; await SaveSettingsAndNotify("Подписки"); }));
         var interval = SettingsInput(Math.Clamp(settings.SubscriptionRefreshIntervalMinutes / 60, 1, 730).ToString(), "24");
         var timeout = SettingsInput(settings.SubscriptionTimeoutSeconds.ToString(), "15");
-        var agent = SettingsInput(settings.SubscriptionUserAgent, "TornexVPN/1.1.1 Windows"); agent.MaxLength = 256;
+        var agent = SettingsInput(settings.SubscriptionUserAgent, "TornexVPN/1.0.0 Windows"); agent.MaxLength = 256;
         subscriptions.Children.Add(Nx.Label("Интервал автообновления, часов (1–730)", 11, Nx.Muted)); subscriptions.Children.Add(interval);
         subscriptions.Children.Add(Nx.Label("Тайм-аут запроса, секунд (5–60)", 11, Nx.Muted)); subscriptions.Children.Add(timeout);
         subscriptions.Children.Add(Nx.Label("User-Agent", 11, Nx.Muted)); subscriptions.Children.Add(agent);
@@ -2849,7 +2849,7 @@ public sealed partial class MainWindow : Window
             }
             settings.SubscriptionRefreshIntervalMinutes = i * 60;
             settings.SubscriptionTimeoutSeconds = t;
-            settings.SubscriptionUserAgent = string.IsNullOrWhiteSpace(agent.Text) ? "TornexVPN/1.1.1 Windows" : agent.Text.Trim().Replace("\r", " ").Replace("\n", " ");
+            settings.SubscriptionUserAgent = string.IsNullOrWhiteSpace(agent.Text) ? "TornexVPN/1.0.0 Windows" : agent.Text.Trim().Replace("\r", " ").Replace("\n", " ");
             await SaveSettingsAndNotify("Подписки");
         }, true));
         root.Children.Add(Card(subscriptions));
@@ -3361,7 +3361,7 @@ public sealed partial class MainWindow : Window
         var root = SettingsSection("О программе", "Tornex VPN для Windows");
         root.Children.Add(Card(Nx.Column(8,
             Nx.Label("Tornex VPN", 20, Nx.Text, FontWeight.Bold),
-            Nx.Label("Версия 1.1.1", 13, Nx.Muted),
+            Nx.Label("Версия 1.0.0", 13, Nx.Muted),
             Nx.Label("Desktop UI: Avalonia 12 · .NET 10 · VPN core: sing-box 1.14.6", 12, Nx.Muted, wrap: true),
             Nx.Label("Windows-версия использует системный TUN и сопоставляет приложения по именам процессов .exe. Android-версия использует Kotlin / Jetpack Compose / VpnService. Экранные разделы и визуальная система унифицированы; различия API платформ остаются.", 12, Nx.Muted, wrap: true),
             Nx.Label("Данные приложения: " + _store.DataDirectory, 10, Nx.Muted, wrap: true))));

@@ -85,7 +85,7 @@ public static class SettingsCodec
         B("autoRefreshOnLaunch", s => s.AutoRefreshOnLaunch, (s, v) => s.AutoRefreshOnLaunch = v, false),
         I("subscriptionRefreshIntervalMinutes", s => s.SubscriptionRefreshIntervalMinutes, (s, v) => s.SubscriptionRefreshIntervalMinutes = v, 1440, 30, 43800),
         B("notifyOnSubscriptionUpdate", s => s.NotifyOnSubscriptionUpdate, (s, v) => s.NotifyOnSubscriptionUpdate = v, false),
-        S("subscriptionUserAgent", s => s.SubscriptionUserAgent, (s, v) => s.SubscriptionUserAgent = v, "TornexVPN/1.1.1 Windows"),
+        S("subscriptionUserAgent", s => s.SubscriptionUserAgent, (s, v) => s.SubscriptionUserAgent = v, "TornexVPN/1.0.0 Windows"),
         I("subscriptionRequestTimeoutSeconds", s => s.SubscriptionTimeoutSeconds, (s, v) => s.SubscriptionTimeoutSeconds = v, 15, 5, 60),
         B("sendHwidInCookie", s => s.SendHwidInCookie, (s, v) => s.SendHwidInCookie = v, false),
         B("pingOnLaunch", s => s.PingOnLaunch, (s, v) => s.PingOnLaunch = v, false),

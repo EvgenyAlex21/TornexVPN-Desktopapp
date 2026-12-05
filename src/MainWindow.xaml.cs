@@ -73,7 +73,7 @@ public partial class MainWindow : Window
     public IReadOnlyList<ChecklistItem> RemainingItems { get; } =
     [
         new("Сертификат издателя", "Нужен собственный code-signing сертификат PFX/Windows Certificate Store с закрытым ключом; он не создаётся и не хранится в исходниках."),
-        new("Публичный канал обновлений", "Нужно разместить подписанный TornexVPN-Setup-2.0.4.exe и JSON-манифест на собственном HTTPS-домене/GitHub Releases, затем указать URL и thumbprint в настройках."),
+        new("Публичный канал обновлений", "Нужно разместить подписанный TornexVPN-Setup-1.0.0.exe и JSON-манифест на собственном HTTPS-домене/GitHub Releases, затем указать URL и thumbprint в настройках."),
         new("Сборка и системная приёмка Windows", "Требуется компиляция на Windows 10/11, проверка WFP на тестовой машине, TUN/DNS/IPv4/IPv6, sleep/resume, crash recovery и различные VPN-протоколы."),
         new("Подписание и распространение release", "В текущей среде нет твоего сертификата издателя, поэтому скрипт подписи готов, но готовый EXE/Setup не может быть выдан за подписанный.")
     ];
@@ -123,7 +123,7 @@ public partial class MainWindow : Window
             UpdateServerCount();
             UpdateCoreStatus();
             _initialized = true;
-            AppendLog("Tornex VPN Windows 2.0.4 запущен.");
+            AppendLog("Tornex VPN Windows 1.0.0 запущен.");
             AppendLog("Локальное хранилище защищено DPAPI для текущей учётной записи Windows.");
             _subscriptionUpdateTimer.Tick += SubscriptionUpdateTimer_Tick;
             _ruleSetUpdateTimer.Tick += RuleSetUpdateTimer_Tick;

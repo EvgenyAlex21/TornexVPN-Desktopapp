@@ -40,7 +40,7 @@ public sealed class SubscriptionClient
         using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         var originalCookieOrigin = current.GetLeftPart(UriPartial.Authority);
         var safeUserAgent = string.IsNullOrWhiteSpace(userAgent)
-            ? "TornexVPN/1.1.1 Windows"
+            ? "TornexVPN/1.0.0 Windows"
             : userAgent.Replace("\r", " ").Replace("\n", " ").Trim();
 
         for (var redirect = 0; redirect <= MaxRedirects; redirect++)
