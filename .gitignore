@@ -1,10 +1,129 @@
-.vs/
+# -----------------------------------------------------------------------------
+# Tornex VPN — Windows / .NET / Avalonia
+# Keep source code, project files, scripts, assets and license notices tracked.
+# Ignore only generated output, local state, downloaded binaries and secrets.
+# -----------------------------------------------------------------------------
+
+# Git / patch leftovers
+*.rej
+*.patch~
+
+# .NET build outputs
 **/bin/
 **/obj/
-publish/
+**/artifacts/
+**/publish/
+**/dist/
+**/TestResults/
+**/BenchmarkDotNet.Artifacts/
 *.user
 *.suo
-*.tmp
-artifacts/
-dist/
-src/runtime/sing-box.exe
+*.tmp_proj
+*.nuget.g.props
+*.nuget.g.targets
+project.lock.json
+project.fragment.lock.json
+
+# Visual Studio / Rider / VS Code local state
+.vs/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/tasks.json
+*.DotSettings.user
+_ReSharper*/
+
+# Logs, dumps and diagnostics generated locally
+*.log
+*.log.*
+*.dmp
+*.hdmp
+*.stackdump
+startup.log
+crashlog.txt
+
+# Local application state / user data (never commit profiles or credentials)
+**/vault.dat
+**/cache.db
+**/cache.db-*
+**/runtime/*.json
+**/runtime/*.jsonc
+**/runtime/*.db
+**/runtime/*.dat
+**/runtime/*.log
+**/logs/
+**/cache/
+**/user-data/
+**/profiles/
+
+# Downloaded VPN engines and native runtime binaries.
+# Get-SingBox.ps1 downloads and verifies sing-box during build.
+/src/runtime/sing-box.exe
+/src/runtime/sing-box
+/src/runtime/xray.exe
+/src/runtime/xray
+/src/runtime/*.dll
+/src/runtime/*.so
+/src/runtime/*.dylib
+# Keep the directory placeholder and third-party license notices tracked.
+!/src/runtime/.gitkeep
+!/src/runtime/*LICENSE*
+!/src/runtime/*NOTICE*
+
+# Packaged application / installer / update artifacts
+*.msi
+*.msix
+*.appx
+*.appxbundle
+*.msixbundle
+*.nupkg
+*.snupkg
+*.apk
+*.aab
+*.exe
+# Source-controlled setup/build scripts and manifests are not ignored.
+
+# Signing material and private keys
+*.pfx
+*.p12
+*.p7b
+*.p7c
+*.pvk
+*.snk
+*.key
+*.pem
+!**/*LICENSE*.pem
+*.cer
+*.crt
+*.der
+*.mobileprovision
+
+# Local environment / secrets
+.env
+.env.*
+!.env.example
+!.env.template
+secrets.json
+appsettings.Local.json
+appsettings.*.Local.json
+
+# OS-generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Editors / temporary files
+*~
+*.swp
+*.swo
+*.bak
+*.old
+*.orig
+*.temp
