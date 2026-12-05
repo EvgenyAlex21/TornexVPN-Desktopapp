@@ -384,8 +384,9 @@ public sealed class WfpKillSwitchService : IDisposable
         return result.ToList();
     }
 
-    private static void CollectEndpoints(JsonNode node, HashSet<(string Host, ushort Port)> result)
+    private static void CollectEndpoints(JsonNode? node, HashSet<(string Host, ushort Port)> result)
     {
+        if (node is null) return;
         if (node is JsonObject obj)
         {
             var type = (string?)obj["type"] ?? "";
@@ -494,6 +495,7 @@ public sealed class WfpKillSwitchService : IDisposable
 
     private void AddDhcpV4Permits()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var dhcpServers = new HashSet<IPAddress> { IPAddress.Broadcast };
         foreach (var networkInterface in NetworkInterface.GetAllNetworkInterfaces())
         {
@@ -678,6 +680,7 @@ public sealed class WfpKillSwitchService : IDisposable
 
     private static bool IsAdministrator()
     {
+        if (!OperatingSystem.IsWindows()) return false;
         try
         {
             using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();

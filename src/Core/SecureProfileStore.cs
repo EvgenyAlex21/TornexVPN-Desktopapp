@@ -110,6 +110,8 @@ public sealed class SecureProfileStore
 
     private static AppSnapshot TryDeserializeLegacyDpapiVault(byte[] blob)
     {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Импорт старого DPAPI-хранилища доступен только в Windows.");
         byte[]? plain = null;
         try
         {
@@ -479,11 +481,17 @@ public sealed class SecureProfileStore
         return key;
     }
 
-    private static byte[] ProtectKey(byte[] key) => ProtectedData.Protect(
-        key, "TornexVPN/Windows/DPAPI/v1"u8.ToArray(), DataProtectionScope.CurrentUser);
+    private static byte[] ProtectKey(byte[] key)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Защита ключа DPAPI доступна только в Windows.");
+        return ProtectedData.Protect(key, "TornexVPN/Windows/DPAPI/v1"u8.ToArray(), DataProtectionScope.CurrentUser);
+    }
 
     private static byte[] UnprotectKey(byte[] protectedKey)
     {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Расшифровка ключа DPAPI доступна только в Windows.");
         var key = ProtectedData.Unprotect(protectedKey, "TornexVPN/Windows/DPAPI/v1"u8.ToArray(), DataProtectionScope.CurrentUser);
         if (key.Length != 32)
             throw new CryptographicException("Некорректная длина ключа защищённого хранилища.");

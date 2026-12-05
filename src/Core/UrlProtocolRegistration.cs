@@ -1,5 +1,6 @@
 using Microsoft.Win32;
 using System.Reflection;
+using System.Runtime.Versioning;
 
 namespace TornexVPN.Desktop.Core;
 
@@ -48,11 +49,14 @@ public static class UrlProtocolRegistration
     public static IReadOnlyList<string> GetRegisteredSchemes()
     {
         if (!OperatingSystem.IsWindows()) return [];
-        return AndroidCompatibleSchemes.Where(scheme =>
-        {
-            using var key = Registry.CurrentUser.OpenSubKey($@"Software\Classes\{scheme}\shell\open\command");
-            return key?.GetValue(null) is string command && IsTornexCommand(command);
-        }).ToArray();
+        return AndroidCompatibleSchemes.Where(IsRegisteredSchemeOnWindows).ToArray();
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool IsRegisteredSchemeOnWindows(string scheme)
+    {
+        using var key = Registry.CurrentUser.OpenSubKey($@"Software\Classes\{scheme}\shell\open\command");
+        return key?.GetValue(null) is string command && IsTornexCommand(command);
     }
 
     public static void UnregisterForCurrentUser(IEnumerable<string>? schemes = null)

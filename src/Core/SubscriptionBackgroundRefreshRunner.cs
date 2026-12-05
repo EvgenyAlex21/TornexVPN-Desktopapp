@@ -173,6 +173,7 @@ public static class SubscriptionBackgroundRefreshRunner
                 node.LastLatencyMs = previous.LastLatencyMs;
                 node.LastProbeStatus = previous.LastProbeStatus;
                 node.LastProbeAt = previous.LastProbeAt;
+                node.LastTunnelLatencyMs = previous.LastTunnelLatencyMs;
             }
             if (oldNodes.Any(old => old.Id == selectedBefore && old.RawConfig.Trim() == node.RawConfig.Trim()))
                 selectedReplacement = node.Id;

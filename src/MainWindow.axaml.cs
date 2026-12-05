@@ -74,12 +74,20 @@ public sealed partial class MainWindow : Window
     private TaskCompletionSource<object?>? _overlayCompletion;
     private readonly HashSet<string> _collapsedSubscriptions = new(StringComparer.Ordinal);
     private bool _portraitLayout;
+    private ScrollViewer? _pageScrollViewer;
+    private DispatcherTimer? _searchSaveTimer;
+    private DispatcherTimer? _toastTimer;
+    private Border? _toastHost;
+    private bool _snapshotLoaded;
+    private TextBlock? _toastText;
     private string _settingsSection = "overview";
     private NxHome? _home;
     private DispatcherTimer? _clock;
     private bool _homeCompact;
     private bool _probeRunning, _autoSelectRunning, _tunnelProbeRunning;
     private string? _probeNodeId;
+    private string? _focusedNodeId;
+    private string? _focusedSubscriptionId;
     private readonly Dictionary<string, string> _probeSummaries = new(StringComparer.Ordinal);
     private string? _tunnelProbeResult;
     private int _autoSelectProgress, _autoSelectTotal;
@@ -116,6 +124,14 @@ public sealed partial class MainWindow : Window
     {
         StartupLog.Write("MainWindow: вход в конструктор.");
         InitializeComponent();
+        // Keep the native Windows caption buttons (minimize, maximize/restore, close).
+        // The close button follows MinimizeToTray below; the tray menu contains the real Exit command.
+        WindowDecorations = Avalonia.Controls.WindowDecorations.Full;
+        ExtendClientAreaToDecorationsHint = false;
+        CanMinimize = true;
+        CanMaximize = true;
+        CanResize = true;
+        ShowInTaskbar = true;
         DragDrop.SetAllowDrop(this, true);
         DragDrop.AddDragOverHandler(this, OnDragOver);
         DragDrop.AddDropHandler(this, OnDrop);
@@ -129,6 +145,12 @@ public sealed partial class MainWindow : Window
         StartupLog.Write("MainWindow: SingBoxEngine назначен.");
         _snapshot = snapshot;
         _startupError = startupError;
+        _collapsedSubscriptions.UnionWith(snapshot.Settings.CollapsedSubscriptionIds ?? []);
+        _page = snapshot.Settings.WindowsLastVisitedPage is "home" or "servers" or "store" or "routes" or "settings"
+            ? snapshot.Settings.WindowsLastVisitedPage : "home";
+        _settingsSection = string.IsNullOrWhiteSpace(snapshot.Settings.WindowsLastSettingsSection)
+            ? "overview" : snapshot.Settings.WindowsLastSettingsSection;
+        _serverSearch = snapshot.Settings.WindowsServerSearchQuery ?? string.Empty;
         _engineStatus = engine.Status;
         StartupLog.Write("MainWindow: зависимости и состояние назначены.");
 
@@ -247,9 +269,20 @@ public sealed partial class MainWindow : Window
     public void CompleteStartupLoad()
     {
         _startupError = null;
+        _snapshotLoaded = true;
+        _collapsedSubscriptions.Clear();
+        _collapsedSubscriptions.UnionWith(_snapshot.Settings.CollapsedSubscriptionIds ?? []);
+        _page = _snapshot.Settings.WindowsLastVisitedPage is "home" or "servers" or "store" or "routes" or "settings"
+            ? _snapshot.Settings.WindowsLastVisitedPage : "home";
+        _settingsSection = string.IsNullOrWhiteSpace(_snapshot.Settings.WindowsLastSettingsSection)
+            ? "overview" : _snapshot.Settings.WindowsLastSettingsSection;
+        _serverSearch = _snapshot.Settings.WindowsServerSearchQuery ?? string.Empty;
+        if (PopulateKnownStoreDescriptions())
+            _ = SaveSnapshotAsync();
         _messageLine.Text = "Локальное хранилище загружено.";
         UpdateTrayMenu();
         RenderCurrentPage();
+        ShowToast("Настройки и состояние интерфейса восстановлены");
     }
 
     /// <summary>Keep the window visible and show a useful message if startup loading fails.</summary>
@@ -400,13 +433,13 @@ public sealed partial class MainWindow : Window
             }
 
             var menu = new NativeMenu();
-            var open = new NativeMenuItem("Открыть Tornex");
+            var open = new NativeMenuItem("Открыть TornexVPN");
             open.Click += (_, _) => ShowMainWindow();
-            _trayPauseItem = new NativeMenuItem("Пауза VPN");
+            _trayPauseItem = new NativeMenuItem("Пауза TornexVPN");
             _trayPauseItem.Click += async (_, _) => await TogglePauseResumeFromTrayAsync();
-            _trayDisconnectItem = new NativeMenuItem("Отключить VPN");
+            _trayDisconnectItem = new NativeMenuItem("Отключить TornexVPN");
             _trayDisconnectItem.Click += async (_, _) => await DisconnectFromTrayAsync();
-            var exit = new NativeMenuItem("Выход из Tornex");
+            var exit = new NativeMenuItem("Выход из TornexVPN");
             exit.Click += async (_, _) => await ExitFromTrayAsync();
             _trayStatusItem = new NativeMenuItem("VPN отключён") { IsEnabled = false };
             menu.Items.Add(_trayStatusItem);
@@ -440,16 +473,18 @@ public sealed partial class MainWindow : Window
 
     private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
     {
-        if (_allowWindowClose || !_snapshot.Settings.MinimizeToTray) return;
-        var vpnNeedsBackground = _engineStatus.State is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting;
-        var protectionNeedsBackground = _engine.KillSwitchIsActive;
-        if (!vpnNeedsBackground && !protectionNeedsBackground) return;
-        if (_trayIcon is null) return;
+        if (_allowWindowClose) return;
+        CaptureCurrentPageUiState();
+        if (_snapshotLoaded) _ = SaveSnapshotAsync();
+        if (!_snapshot.Settings.MinimizeToTray || _trayIcon is null) return;
+
+        // The native X button hides TornexVPN instead of terminating it. This keeps the
+        // tray commands available even while disconnected; "Выход из TornexVPN" exits fully.
         e.Cancel = true;
         ShowInTaskbar = false;
         Hide();
-        _messageLine.Text = "Tornex продолжает работать в системном трее. Используйте меню значка для управления VPN.";
-        StartupLog.Write("Окно скрыто в системный трей; VPN/WFP lifecycle остаётся активным.");
+        _messageLine.Text = "TornexVPN скрыт в системном трее. Для полного выхода используйте меню значка.";
+        StartupLog.Write("Окно скрыто в системный трей по команде закрытия; процесс остаётся доступен из меню трея.");
     }
 
     private void ShowMainWindow()
@@ -467,7 +502,10 @@ public sealed partial class MainWindow : Window
             if (_engineStatus.State == TunnelState.Running)
                 await _engine.PauseAsync();
             else if (_engineStatus.State == TunnelState.Paused)
-                await _engine.ResumeAsync();
+            {
+                if (await EnsureNoCompetingVpnConnectionsAsync())
+                    await _engine.ResumeAsync();
+            }
             else
                 await ShowMessageAsync("Управление VPN", "Пауза доступна только для активного или приостановленного подключения.");
         }
@@ -488,6 +526,8 @@ public sealed partial class MainWindow : Window
 
     private async Task ExitFromTrayAsync()
     {
+        CaptureCurrentPageUiState();
+        await SaveSnapshotAsync();
         if (_engine.KillSwitchIsActive)
         {
             var confirmed = await ConfirmAsync("Отключить защиту и выйти?",
@@ -512,7 +552,7 @@ public sealed partial class MainWindow : Window
         var active = state is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting;
         if (_trayPauseItem is not null)
         {
-            _trayPauseItem.Header = state == TunnelState.Paused ? "Возобновить VPN" : "Пауза VPN";
+            _trayPauseItem.Header = state == TunnelState.Paused ? "Возобновить TornexVPN" : "Пауза TornexVPN";
             _trayPauseItem.IsEnabled = state is TunnelState.Running or TunnelState.Paused;
         }
         if (_trayDisconnectItem is not null) _trayDisconnectItem.IsEnabled = active;
@@ -528,7 +568,7 @@ public sealed partial class MainWindow : Window
         var speed = _snapshot.Settings.ShowSpeedInNotification && state == TunnelState.Running && _lastTrafficSample is { } sample
             ? $" · ↓ {FormatRate(sample.ReceiveBytesPerSecond)} ↑ {FormatRate(sample.SendBytesPerSecond)}"
             : string.Empty;
-        _trayIcon.ToolTipText = "Tornex VPN — " + label + speed;
+        _trayIcon.ToolTipText = "TornexVPN — " + label + speed;
         if (_trayStatusItem is not null) _trayStatusItem.Header = "VPN: " + label + speed;
     }
 
@@ -562,7 +602,10 @@ public sealed partial class MainWindow : Window
                     switch (action)
                     {
                         case "start":
-                            if (_engineStatus.State == TunnelState.Paused) await _engine.ResumeAsync();
+                            if (_engineStatus.State == TunnelState.Paused)
+                            {
+                                if (await EnsureNoCompetingVpnConnectionsAsync()) await _engine.ResumeAsync();
+                            }
                             else if (_engineStatus.State is TunnelState.Disconnected or TunnelState.Failed) await ToggleConnectionAsync();
                             // Running/Starting/Reconnecting already satisfy the Android START intent; never toggle them off.
                             break;
@@ -612,10 +655,10 @@ public sealed partial class MainWindow : Window
         // Все разделы используют один scroll-host и одинаковую ширину контента, как Android.
         // В отличие от прежнего Windows-макета здесь нет второй глобальной шапки над экранами.
         _pageHost.HorizontalAlignment = HorizontalAlignment.Stretch;
-        _pageHost.MaxWidth = 760;
+        _pageHost.MaxWidth = 1040;
         var pageFrame = new Border
         {
-            MaxWidth = 760,
+            MaxWidth = 1040,
             HorizontalAlignment = HorizontalAlignment.Center,
             Child = _pageHost
         };
@@ -624,13 +667,33 @@ public sealed partial class MainWindow : Window
             Content = pageFrame,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Margin = new Thickness(20, 8, 20, 28)
+            Margin = new Thickness(20, 14, 20, 24)
         };
+        _pageScrollViewer = scroll;
         _legacyView = scroll;
         _contentHost.Child = scroll;
         Content = _shellRoot;
 
         UpdateResponsiveShell(force: true);
+        _toastText = Nx.Label(string.Empty, 12, Colors.White, FontWeight.SemiBold, wrap: true);
+        _toastHost = new Border
+        {
+            IsVisible = false,
+            MaxWidth = 420,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(12, 14, 18, 0),
+            Padding = new Thickness(14, 10),
+            CornerRadius = new CornerRadius(12),
+            Background = Nx.B(Nx.SurfaceHigh),
+            BorderBrush = Nx.B(Nx.Line),
+            BorderThickness = new Thickness(1),
+            Child = _toastText
+        };
+        Grid.SetRow(_toastHost, 0);
+        Grid.SetColumn(_toastHost, _portraitLayout ? 0 : 1);
+        _toastHost.ZIndex = 100;
+        _shellRoot.Children.Add(_toastHost);
         SizeChanged += (_, _) =>
         {
             var oldPortrait = _portraitLayout;
@@ -699,7 +762,7 @@ public sealed partial class MainWindow : Window
             finally { _clockTickBusy = false; }
         };
         _clock.Start();
-        Navigate("home");
+        Navigate(_page);
         UpdateGlobalStatus();
         UpdateDisplayAwakeRequest();
         StartupLog.Write("BuildShell: оболочка готова.");
@@ -714,27 +777,121 @@ public sealed partial class MainWindow : Window
         if (_shellRoot is null) return;
 
         var width = ClientSize.Width > 0 ? ClientSize.Width : Bounds.Width;
-        if (width <= 0) width = 796;
-        var navWidth = Math.Clamp(width - 36, 220, 760);
-        var firstLayout = !_portraitLayout;
+        if (width <= 0) width = 540;
+        // По запросу пользователя сохраняем нижнюю Android-панель навигации
+        // на всех размерах окна Windows. Боковая панель больше не используется.
+        var layoutChanged = !_portraitLayout;
         _portraitLayout = true;
-        _navContainer.Width = navWidth;
+
+        _navContainer.Width = Math.Clamp(width - 28, 220, 760);
         _navContainer.MaxWidth = 760;
         _navContainer.HorizontalAlignment = HorizontalAlignment.Center;
         _navContainer.VerticalAlignment = VerticalAlignment.Bottom;
 
-        if (!force && !firstLayout) return;
+        if (!force && !layoutChanged)
+        {
+            if (_toastHost is not null)
+            {
+                Grid.SetColumn(_toastHost, 0);
+                Grid.SetColumnSpan(_toastHost, 1);
+            }
+            return;
+        }
 
         _shellRoot.ColumnDefinitions.Clear();
         _shellRoot.RowDefinitions.Clear();
         _shellRoot.ColumnDefinitions.Add(new ColumnDefinition(1, GridUnitType.Star));
         _shellRoot.RowDefinitions.Add(new RowDefinition(1, GridUnitType.Star));
         _shellRoot.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+
         Grid.SetRow(_contentHost, 0);
         Grid.SetColumn(_contentHost, 0);
         Grid.SetRow(_navContainer, 1);
         Grid.SetColumn(_navContainer, 0);
+
+        if (_toastHost is not null)
+        {
+            Grid.SetRow(_toastHost, 0);
+            Grid.SetColumn(_toastHost, 0);
+            Grid.SetColumnSpan(_toastHost, 1);
+        }
         RebuildNav();
+    }
+
+    private string CurrentPageScrollKey(string? page = null)
+    {
+        var target = page ?? _page;
+        return target == "settings" ? "settings:" + _settingsSection : target;
+    }
+
+    private void CaptureCurrentPageUiState()
+    {
+        var key = CurrentPageScrollKey();
+        var offset = _page == "home" ? _home?.ScrollOffset : _pageScrollViewer?.Offset.Y;
+        if (offset is { } value && double.IsFinite(value))
+            _snapshot.Settings.WindowsPageScrollOffsets[key] = Math.Clamp(value, 0, 1_000_000);
+        _snapshot.Settings.WindowsLastVisitedPage = _page;
+        _snapshot.Settings.WindowsLastSettingsSection = _settingsSection;
+        _snapshot.Settings.WindowsServerSearchQuery = _serverSearch;
+        _snapshot.Settings.CollapsedSubscriptionIds = _collapsedSubscriptions.ToList();
+    }
+
+    private void RestorePageUiState(string page)
+    {
+        var offset = _snapshot.Settings.WindowsPageScrollOffsets.GetValueOrDefault(CurrentPageScrollKey(page));
+        if (page == "home")
+        {
+            _home?.RestoreScrollOffset(offset);
+            return;
+        }
+        if (_pageScrollViewer is null) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_pageScrollViewer is null) return;
+            var max = Math.Max(0, _pageScrollViewer.Extent.Height - _pageScrollViewer.Viewport.Height);
+            _pageScrollViewer.Offset = new Vector(_pageScrollViewer.Offset.X, Math.Clamp(offset, 0, max));
+        }, DispatcherPriority.Background);
+    }
+
+    private void ScheduleUiStateSave()
+    {
+        _searchSaveTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
+        _searchSaveTimer.Stop();
+        _searchSaveTimer.Tick -= OnSearchSaveTimerTick;
+        _searchSaveTimer.Tick += OnSearchSaveTimerTick;
+        _searchSaveTimer.Start();
+    }
+
+    private void OnSearchSaveTimerTick(object? sender, EventArgs e)
+    {
+        _searchSaveTimer?.Stop();
+        _snapshot.Settings.WindowsServerSearchQuery = _serverSearch;
+        _snapshot.Settings.CollapsedSubscriptionIds = _collapsedSubscriptions.ToList();
+        _ = SaveSnapshotAsync();
+    }
+
+    private void ShowToast(string message, bool isError = false)
+    {
+        if (_toastHost is null || _toastText is null)
+        {
+            _messageLine.Text = message;
+            return;
+        }
+        _toastText.Text = message;
+        _toastHost.Background = Nx.B(isError ? Nx.A(Nx.Red, 0.18) : Nx.SurfaceHigh);
+        _toastHost.BorderBrush = Nx.B(isError ? Nx.A(Nx.Red, 0.65) : Nx.A(Nx.Cyan, 0.45));
+        _toastHost.IsVisible = true;
+        _toastTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.5) };
+        _toastTimer.Stop();
+        _toastTimer.Tick -= OnToastTimerTick;
+        _toastTimer.Tick += OnToastTimerTick;
+        _toastTimer.Start();
+    }
+
+    private void OnToastTimerTick(object? sender, EventArgs e)
+    {
+        _toastTimer?.Stop();
+        if (_toastHost is not null) _toastHost.IsVisible = false;
     }
 
     private void ApplyThemeFromSettings()
@@ -769,9 +926,7 @@ public sealed partial class MainWindow : Window
             if (i < 0 || i >= NavItems.Length) return;
             RequestNavigate(NavItems[i].Id);
         };
-        _navContainer.Child = _portraitLayout
-            ? Nx.BottomNav(items, Math.Max(0, index), select)
-            : Nx.SideNav(items, Math.Max(0, index), select);
+        _navContainer.Child = Nx.BottomNav(items, Math.Max(0, index), select);
     }
 
     private bool ExtraBool(string key, bool fallback) =>
@@ -820,7 +975,19 @@ public sealed partial class MainWindow : Window
     private void Navigate(string page)
     {
         StartupLog.Write($"NAV[00] вход: page='{page}', current='{_page}', nodes={_snapshot.Nodes?.Count ?? -1}, subscriptions={_snapshot.Subscriptions?.Count ?? -1}.");
+        CaptureCurrentPageUiState();
+        if (_page == "servers" && page != "servers")
+        {
+            // Focus is a one-navigation hint from Home, not a persistent override of a user's
+            // collapsed subscription state.
+            _focusedNodeId = null;
+            _focusedSubscriptionId = null;
+        }
         _page = page;
+        _snapshot.Settings.WindowsLastVisitedPage = page;
+        _snapshot.Settings.WindowsLastSettingsSection = _settingsSection;
+        if (page == "servers") _serverSearch = _snapshot.Settings.WindowsServerSearchQuery ?? string.Empty;
+        RebuildNav();
         try
         {
             StartupLog.Write($"NAV[01] ApplyThemeFromSettings: начало ({page}).");
@@ -890,6 +1057,8 @@ public sealed partial class MainWindow : Window
             RebuildNav();
             StartupLog.Write($"NAV[10] RebuildNav выход ({page}).");
             if (_contentHost.Child is { } pageContent) Nx.AnimateIn(pageContent, 230, 9);
+            RestorePageUiState(page);
+            if (_snapshotLoaded) _ = SaveSnapshotAsync();
             StartupLog.Write($"Navigate: раздел '{page}' построен с плавным появлением.");
         }
         catch (Exception ex)
@@ -939,6 +1108,7 @@ public sealed partial class MainWindow : Window
             DisplayNodeId = null,
             ProbeSummary = selected is null ? null : _probeSummaries.GetValueOrDefault(selected.Id) ?? selected.LastProbeStatus,
             SelectedPingMs = selected?.LastLatencyMs,
+            SelectedTunnelPingMs = selected?.LastTunnelLatencyMs,
             SelectedProbeRunning = selected is not null && _probeRunning && _probeNodeId == selected.Id,
             AutoSelectRunning = _autoSelectRunning,
             AutoSelectProgress = _autoSelectProgress,
@@ -953,12 +1123,29 @@ public sealed partial class MainWindow : Window
             OnAutoSelect = () => _ = AutoSelectServerAsync(),
             OnImport = () => _ = ImportFromClipboardAsync(),
             OnImportFile = () => _ = ImportFromFileAsync(),
-            OnOpenServers = () => RequestNavigate("servers"),
-            OnOpenSelectedServer = _ => RequestNavigate("servers"),
-            OnOpenSubscription = _ => RequestNavigate("servers"),
+            OnOpenServers = () => OpenServersFromHome(null, null),
+            OnOpenSelectedServer = node => OpenServersFromHome(node, null),
+            OnOpenSubscription = subscriptionId => OpenServersFromHome(null, subscriptionId),
             OnProbeSelected = () => _ = ProbeSelectedAsync(),
             OnExportSelected = () => _ = ExportSelectedConfigAsync()
         };
+    }
+
+    private void OpenServersFromHome(NodeProfile? node, string? subscriptionId)
+    {
+        _focusedNodeId = node?.Id;
+        _focusedSubscriptionId = subscriptionId ?? node?.SubscriptionId ??
+            (node is null ? null : _snapshot.Subscriptions.FirstOrDefault(sub => sub.NodeIds.Contains(node.Id, StringComparer.Ordinal))?.Id);
+        _serverSearch = string.Empty;
+        _snapshot.Settings.WindowsServerSearchQuery = string.Empty;
+
+        // As in Android HomeScreen, clear list-only filters so the requested item is not hidden.
+        _snapshot.Settings.ServerProtocolFilter = "all";
+        _snapshot.Settings.ServerPingFilter = "all";
+        _snapshot.Settings.WindowsServerSearchQuery = _serverSearch;
+        _snapshot.Settings.CollapsedSubscriptionIds = _collapsedSubscriptions.ToList();
+        _ = SaveSnapshotAsync();
+        RequestNavigate("servers");
     }
 
     /// <summary>Проверка выбранного узла с главного экрана.</summary>
@@ -977,11 +1164,34 @@ public sealed partial class MainWindow : Window
         RenderCurrentPage();
         try
         {
-            var result = await ProbeNodeAsync(node, _snapshot.Settings);
-            node.LastLatencyMs = result.Milliseconds;
-            node.LastProbeStatus = result.Summary;
+            if (_engineStatus.State == TunnelState.Running)
+            {
+                EnsureTornexProcessIsRouted(_snapshot.Settings);
+                var (milliseconds, host) = await ProbeCurrentTunnelHttpWithFallbackAsync(_snapshot.Settings);
+                node.LastTunnelLatencyMs = milliseconds;
+                var method = _snapshot.Settings.PingMethod == "proxy_head" ? "HEAD" : "GET";
+                node.LastProbeStatus = $"Через VPN: HTTPS {method} {milliseconds} мс · ответ от {host}";
+            }
+            else
+            {
+                var result = await ProbeNodeAsync(node, _snapshot.Settings);
+                node.LastLatencyMs = result.Milliseconds;
+                node.LastProbeStatus = result.Summary;
+            }
             node.LastProbeAt = DateTimeOffset.UtcNow;
-            _probeSummaries[node.Id] = result.Summary;
+            _probeSummaries[node.Id] = node.LastProbeStatus ?? "Проверка завершена";
+            await SaveSnapshotAsync();
+        }
+        catch (Exception ex)
+        {
+            var detail = ex is OperationCanceledException
+                ? "превышено время ожидания"
+                : ex.Message;
+            node.LastProbeStatus = _engineStatus.State == TunnelState.Running
+                ? "Проверка через VPN не выполнена: " + detail
+                : "Ошибка проверки узла: " + detail;
+            node.LastProbeAt = DateTimeOffset.UtcNow;
+            _probeSummaries[node.Id] = node.LastProbeStatus;
             await SaveSnapshotAsync();
         }
         finally
@@ -989,6 +1199,24 @@ public sealed partial class MainWindow : Window
             _probeRunning = false;
             _probeNodeId = null;
             RenderCurrentPage();
+        }
+    }
+
+    private static void EnsureTornexProcessIsRouted(AppSettings settings)
+    {
+        var currentProcess = Path.GetFileName(Environment.ProcessPath ?? "TornexVPN.exe");
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            currentProcess,
+            "TornexVPN.exe"
+        };
+        var selected = settings.SelectedPackages;
+        switch (RoutingPolicyCompiler.NormalizeMode(settings.RoutingMode))
+        {
+            case RoutingPolicyCompiler.ModeInclude when !selected.Any(names.Contains):
+                throw new InvalidOperationException("Проверка через VPN невозможна: в режиме «Только выбранные» добавьте TornexVPN.exe в список приложений, направляемых через VPN.");
+            case RoutingPolicyCompiler.ModeExclude when selected.Any(names.Contains):
+                throw new InvalidOperationException("Проверка через VPN невозможна: TornexVPN.exe исключён из VPN-туннеля. Уберите его из списка исключений.");
         }
     }
 
@@ -1106,7 +1334,8 @@ public sealed partial class MainWindow : Window
         var keepAlive = settings.PingMode == "keepalive";
         var repeats = settings.PingMode is "double" or "keepalive" ? 2 : 1;
         var method = settings.PingMethod == "proxy_head" ? HttpMethod.Head : HttpMethod.Get;
-        using var handler = new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false };
+        // Do not let a system HTTP proxy bypass the VPN tunnel during an RTT probe.
+        using var handler = new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false };
         using var client = new HttpClient(handler) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
         long best = long.MaxValue;
         for (var index = 0; index < repeats; index++)
@@ -1192,7 +1421,9 @@ public sealed partial class MainWindow : Window
         var search = Nx.SearchField(_serverSearch, value =>
         {
             _serverSearch = value;
+            _snapshot.Settings.WindowsServerSearchQuery = value;
             RenderServerList(serverList);
+            ScheduleUiStateSave();
         }, "Поиск по названию, адресу или протоколу…", Nx.Icons.Search);
         _pageHost.Children.Add(search);
 
@@ -1249,6 +1480,21 @@ public sealed partial class MainWindow : Window
             "untested" => queryNodes.Where(node => node.LastLatencyMs is null).ToList(),
             _ => queryNodes
         };
+
+        if (_focusedNodeId is not null)
+        {
+            var focused = _snapshot.Nodes.FirstOrDefault(node => node.Id == _focusedNodeId);
+            if (focused is not null && queryNodes.All(node => node.Id != focused.Id)) queryNodes.Add(focused);
+        }
+        if (_focusedSubscriptionId is not null)
+        {
+            var focusedSubscription = _snapshot.Subscriptions.FirstOrDefault(sub => sub.Id == _focusedSubscriptionId);
+            if (focusedSubscription is not null)
+            {
+                foreach (var node in _snapshot.Nodes.Where(node => node.SubscriptionId == focusedSubscription.Id || focusedSubscription.NodeIds.Contains(node.Id, StringComparer.Ordinal)))
+                    if (queryNodes.All(existing => existing.Id != node.Id)) queryNodes.Add(node);
+            }
+        }
 
         List<NodeProfile> SortNodes(IEnumerable<NodeProfile> source)
         {
@@ -1309,7 +1555,8 @@ public sealed partial class MainWindow : Window
         {
             var group = new StackPanel { Spacing = 8 };
             var collapsed = _collapsedSubscriptions.Contains(subscription.Id) &&
-                _snapshot.Settings.AllowCollapseSubscriptions && !subscription.KeepExpanded;
+                _snapshot.Settings.AllowCollapseSubscriptions && !subscription.KeepExpanded &&
+                _focusedSubscriptionId != subscription.Id;
             var visible = subscription.Enabled && !subscription.HideServers && !collapsed;
             var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto"), VerticalAlignment = VerticalAlignment.Center };
 
@@ -1324,10 +1571,17 @@ public sealed partial class MainWindow : Window
                     {
                         subscription.HideServers = false;
                         _ = SaveSnapshotAsync();
+                        ShowToast("Серверы подписки показаны");
                     }
                     else if (_snapshot.Settings.AllowCollapseSubscriptions && !subscription.KeepExpanded)
                     {
-                        if (!_collapsedSubscriptions.Add(subscription.Id)) _collapsedSubscriptions.Remove(subscription.Id);
+                        _focusedSubscriptionId = null;
+                        _focusedNodeId = null;
+                        var isNowCollapsed = _collapsedSubscriptions.Add(subscription.Id);
+                        if (!isNowCollapsed) _collapsedSubscriptions.Remove(subscription.Id);
+                        _snapshot.Settings.CollapsedSubscriptionIds = _collapsedSubscriptions.ToList();
+                        _ = SaveSnapshotAsync();
+                        ShowToast(isNowCollapsed ? "Серверы подписки свёрнуты" : "Серверы подписки развёрнуты");
                     }
                     RenderCurrentPage();
                 }, Nx.Muted, 26);
@@ -1367,15 +1621,15 @@ public sealed partial class MainWindow : Window
             }, subscription.Pinned ? Nx.Amber : Nx.Muted));
             if (subscription.CustomRefreshIntervalMinutes is { } refreshMinutes)
                 actions.Children.Add(Nx.Pill(refreshMinutes % 60 == 0 ? $"{refreshMinutes / 60}ч" : $"{refreshMinutes}м", Nx.Muted));
-            actions.Children.Add(MiniActionButton("↻", () => RefreshSubscriptionAsync(subscription), Nx.Violet));
-            actions.Children.Add(MiniActionButton("◉", () => ProbeSubscriptionAsync(subscription), Nx.Cyan));
-            actions.Children.Add(MiniActionButton("⋮", () => ShowSubscriptionActionsAsync(subscription), Nx.Muted));
+            actions.Children.Add(MiniActionButton("↻", () => RunUiAction(() => RefreshSubscriptionAsync(subscription), "Обновление подписки"), Nx.Violet));
+            actions.Children.Add(MiniActionButton("◉", () => RunUiAction(() => ProbeSubscriptionAsync(subscription), "Проверка подписки"), Nx.Cyan));
+            actions.Children.Add(MiniActionButton("⋮", () => RunUiAction(() => ShowSubscriptionActionsAsync(subscription), "Управление подпиской"), Nx.Muted));
             Grid.SetColumn(actions, 3);
             header.Children.Add(actions);
             group.Children.Add(header);
 
             var statusRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), VerticalAlignment = VerticalAlignment.Center };
-            var checkedCount = allNodes.Count(node => node.LastLatencyMs is > 0 || !string.IsNullOrWhiteSpace(node.LastProbeStatus));
+            var checkedCount = allNodes.Count(node => node.LastLatencyMs is > 0 || node.LastTunnelLatencyMs is > 0 || !string.IsNullOrWhiteSpace(node.LastProbeStatus));
             statusRow.Children.Add(Nx.Label(
                 $"{(subscription.Enabled ? "Активна" : "Отключена")} · {checkedCount}/{allNodes.Count} проверено" +
                 (subscription.HideServers ? " · серверы скрыты" : collapsed ? " · свёрнута" : ""),
@@ -1406,7 +1660,9 @@ public sealed partial class MainWindow : Window
                     group.Children.Add(BuildServerNodeCard(node));
             }
 
-            var borderColor = subscription.Pinned ? Nx.A(Nx.Violet, 0.68) : Nx.Line;
+            var borderColor = _focusedSubscriptionId == subscription.Id
+                ? Nx.Cyan
+                : subscription.Pinned ? Nx.A(Nx.Violet, 0.68) : Nx.Line;
             var subscriptionCard = Nx.Card(group, borderColor: borderColor, padding: 13);
             list.Children.Add(subscriptionCard);
             if (animatedSubscriptionCards++ < 6) Nx.AnimateIn(subscriptionCard, 190, 5);
@@ -1449,8 +1705,12 @@ public sealed partial class MainWindow : Window
             heading.Children.Add(selectedMark);
         }
         if (node.LastLatencyMs is > 0) heading.Children.Add(PingIndicator(node.LastLatencyMs.Value, _snapshot.Settings.PingDisplayMode));
+        if (_focusedNodeId == node.Id)
+            heading.Children.Add(Nx.Pill("ОТКРЫТ", Nx.Cyan));
         info.Children.Add(heading);
         info.Children.Add(Nx.Label($"{node.Protocol}  ·  {node.EndpointLabel}", 11, Nx.Muted, maxLines: 1, ellipsis: true));
+        if (node.LastTunnelLatencyMs is > 0)
+            info.Children.Add(Nx.Pill($"Через VPN · {node.LastTunnelLatencyMs} мс", Nx.Cyan));
         var status = _probeSummaries.GetValueOrDefault(node.Id) ?? node.LastProbeStatus;
         if (!string.IsNullOrWhiteSpace(status))
             info.Children.Add(Nx.Label(status, 9, IsProbeFailure(status) ? Nx.Red : Nx.Muted, maxLines: 1, ellipsis: true));
@@ -1472,12 +1732,13 @@ public sealed partial class MainWindow : Window
         if (_probeRunning && _probeNodeId == node.Id)
             controls.Children.Add(new TornexVPN.Desktop.UI.Spinner(17, Nx.Amber) { Margin = new Thickness(5, 0), VerticalAlignment = VerticalAlignment.Center });
         else
-            controls.Children.Add(MiniActionButton("◉", () => ProbeNodeFromListAsync(node), Nx.Cyan));
-        controls.Children.Add(MiniActionButton("⋮", () => ShowNodeActionsAsync(node), Nx.Muted));
+            controls.Children.Add(MiniActionButton("◉", () => RunUiAction(() => ProbeNodeFromListAsync(node), "Проверка сервера"), Nx.Cyan));
+        controls.Children.Add(MiniActionButton("⋮", () => RunUiAction(() => ShowNodeActionsAsync(node), "Управление сервером"), Nx.Muted));
         Grid.SetColumn(controls, 2);
         grid.Children.Add(controls);
 
-        return Nx.Card(grid, borderColor: selected ? Nx.Violet : Nx.Line, padding: 11);
+        var borderColor = _focusedNodeId == node.Id ? Nx.Cyan : selected ? Nx.Violet : Nx.Line;
+        return Nx.Card(grid, borderColor: borderColor, padding: 11);
     }
 
     private static bool MatchesProtocolFilter(string protocolValue, string filter)
@@ -1499,6 +1760,84 @@ public sealed partial class MainWindow : Window
         };
     }
 
+    /// <summary>Allows horizontal filter chips to be panned with a held left mouse button.</summary>
+    private static void EnableMouseDragScroll(ScrollViewer scroll)
+    {
+        IPointer? activePointer = null;
+        Point pressPosition = default;
+        double initialOffset = 0;
+        var dragging = false;
+
+        // Chips capture the pointer themselves to support clicks. Listen even when that
+        // child has marked PointerPressed as handled, then take capture only after a drag threshold.
+        scroll.AddHandler(InputElement.PointerPressedEvent, (_, e) =>
+        {
+            if (e.Pointer.Type != PointerType.Mouse || !e.GetCurrentPoint(scroll).Properties.IsLeftButtonPressed)
+                return;
+
+            activePointer = e.Pointer;
+            pressPosition = e.GetPosition(scroll);
+            initialOffset = scroll.Offset.X;
+            dragging = false;
+        }, Avalonia.Interactivity.RoutingStrategies.Bubble, handledEventsToo: true);
+
+        scroll.PointerMoved += (_, e) =>
+        {
+            if (activePointer != e.Pointer || !e.GetCurrentPoint(scroll).Properties.IsLeftButtonPressed)
+                return;
+
+            var current = e.GetPosition(scroll);
+            var delta = current.X - pressPosition.X;
+            if (!dragging && Math.Abs(delta) >= 6)
+            {
+                dragging = true;
+                e.Pointer.Capture(scroll);
+            }
+
+            if (!dragging) return;
+            var maxOffset = Math.Max(0, scroll.Extent.Width - scroll.Viewport.Width);
+            scroll.Offset = new Vector(Math.Clamp(initialOffset - delta, 0, maxOffset), scroll.Offset.Y);
+            e.Handled = true;
+        };
+
+        scroll.AddHandler(InputElement.PointerReleasedEvent, (_, e) =>
+        {
+            if (activePointer != e.Pointer) return;
+            var wasDragging = dragging;
+            activePointer = null;
+            dragging = false;
+            if (!wasDragging) return;
+            e.Pointer.Capture(null);
+            e.Handled = true;
+        }, Avalonia.Interactivity.RoutingStrategies.Bubble, handledEventsToo: true);
+    }
+
+    private static Border StoreCountBadge(int count)
+    {
+        const double diameter = 38;
+        return new Border
+        {
+            Width = diameter,
+            Height = diameter,
+            MinWidth = diameter,
+            MinHeight = diameter,
+            CornerRadius = new CornerRadius(diameter / 2),
+            Background = Nx.B(Nx.A(Nx.Green, 0.14)),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = count.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                FontSize = Nx.ScaleFont(11),
+                FontWeight = FontWeight.SemiBold,
+                Foreground = Nx.B(Nx.Green),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextAlignment = TextAlignment.Center
+            }
+        };
+    }
+
     private void ShowServerFilterDialog()
     {
         var protocolOptions = new (string Id, string Label)[]
@@ -1517,13 +1856,18 @@ public sealed partial class MainWindow : Window
         var protocolHost = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         var sortHost = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         var pingHost = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-        static ScrollViewer ChipRail(Control content) => new()
+        static ScrollViewer ChipRail(Control content)
         {
-            Content = content,
-            Height = 44,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
-        };
+            var rail = new ScrollViewer
+            {
+                Content = content,
+                Height = 44,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            EnableMouseDragScroll(rail);
+            return rail;
+        }
 
         void RebuildChips(StackPanel target, (string Id, string Label)[] options, string current, Action<string> changed)
         {
@@ -1587,10 +1931,29 @@ public sealed partial class MainWindow : Window
             case 1: await ProbeSubscriptionAsync(subscription); break;
             case 2: await EditSubscriptionAsync(subscription); break;
             case 3: await SetSubscriptionEnabledAsync(subscription, !subscription.Enabled); break;
-            case 4: subscription.Pinned = !subscription.Pinned; await SaveSnapshotAsync(); RenderCurrentPage(); break;
-            case 5: subscription.HideServers = !subscription.HideServers; _collapsedSubscriptions.Remove(subscription.Id); await SaveSnapshotAsync(); RenderCurrentPage(); break;
-            case 6: subscription.ShowOnHome = !subscription.ShowOnHome; await SaveSnapshotAsync(); RenderCurrentPage(); break;
-            case 7: subscription.KeepExpanded = !subscription.KeepExpanded; if (subscription.KeepExpanded) _collapsedSubscriptions.Remove(subscription.Id); await SaveSnapshotAsync(); RenderCurrentPage(); break;
+            case 4:
+                subscription.Pinned = !subscription.Pinned;
+                await SaveSnapshotAsync(); RenderCurrentPage(); ShowToast(subscription.Pinned ? "Подписка закреплена" : "Подписка откреплена");
+                break;
+            case 5:
+                subscription.HideServers = !subscription.HideServers;
+                _collapsedSubscriptions.Remove(subscription.Id);
+                _snapshot.Settings.CollapsedSubscriptionIds = _collapsedSubscriptions.ToList();
+                await SaveSnapshotAsync(); RenderCurrentPage();
+                ShowToast(subscription.HideServers ? "Серверы подписки скрыты" : "Серверы подписки показаны");
+                break;
+            case 6:
+                subscription.ShowOnHome = !subscription.ShowOnHome;
+                await SaveSnapshotAsync(); RenderCurrentPage();
+                ShowToast(subscription.ShowOnHome ? "Подписка показана на главной" : "Подписка скрыта с главной");
+                break;
+            case 7:
+                subscription.KeepExpanded = !subscription.KeepExpanded;
+                if (subscription.KeepExpanded) _collapsedSubscriptions.Remove(subscription.Id);
+                _snapshot.Settings.CollapsedSubscriptionIds = _collapsedSubscriptions.ToList();
+                await SaveSnapshotAsync(); RenderCurrentPage();
+                ShowToast(subscription.KeepExpanded ? "Сворачивание отключено для этой подписки" : "Сворачивание разрешено");
+                break;
             case 8: await DeleteSubscriptionAsync(subscription); break;
         }
     }
@@ -1608,12 +1971,16 @@ public sealed partial class MainWindow : Window
         subscription.Enabled = enabled;
         await SaveSnapshotAsync();
         RenderCurrentPage();
+        ShowToast(enabled ? "Подписка включена" : "Подписка отключена");
     }
 
     private async Task DeleteSubscriptionAsync(SubscriptionProfile subscription)
     {
-        var confirm = await ChooseAsync("Удалить подписку?", ["Удалить подписку и её серверы", "Отмена"]);
-        if (confirm != 0) return;
+        if (_snapshot.Settings.ConfirmDelete)
+        {
+            var confirm = await ConfirmAsync("Удалить подписку?", $"Подписка «{subscription.Name}» и связанные серверы будут удалены.", "Удалить подписку");
+            if (!confirm) return;
+        }
         var nodeIds = _snapshot.Nodes.Where(node => node.SubscriptionId == subscription.Id || subscription.NodeIds.Contains(node.Id, StringComparer.Ordinal))
             .Select(node => node.Id).ToHashSet(StringComparer.Ordinal);
         if (_snapshot.SelectedNodeId is { } selectedId && nodeIds.Contains(selectedId) &&
@@ -1623,6 +1990,7 @@ public sealed partial class MainWindow : Window
         foreach (var other in _snapshot.Subscriptions) other.NodeIds.RemoveAll(nodeIds.Contains);
         _snapshot.Subscriptions.Remove(subscription);
         _collapsedSubscriptions.Remove(subscription.Id);
+        _snapshot.Settings.CollapsedSubscriptionIds = _collapsedSubscriptions.ToList();
         foreach (var id in nodeIds) _probeSummaries.Remove(id);
         if (_snapshot.SelectedNodeId is { } current && nodeIds.Contains(current)) _snapshot.SelectedNodeId = GetActiveNodes().FirstOrDefault()?.Id;
         await SaveSnapshotAsync();
@@ -1659,9 +2027,27 @@ public sealed partial class MainWindow : Window
         if (!settings.StorePaidSection)
         {
             var warning = new StackPanel { Spacing = 9 };
-            warning.Children.Add(Nx.Row(8,
-                Nx.Label("ⓘ", 20, Nx.Amber, FontWeight.Bold),
-                Nx.Label("Важное предупреждение", 14, Nx.Text, FontWeight.SemiBold)));
+            var warningHeader = new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("28,*"),
+                MinHeight = 28,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            warningHeader.Children.Add(new TextBlock
+            {
+                Text = "ⓘ",
+                FontSize = Nx.ScaleFont(20),
+                FontWeight = FontWeight.Bold,
+                Foreground = Nx.B(Nx.Amber),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextAlignment = TextAlignment.Center
+            });
+            var warningTitle = Nx.Label("Важное предупреждение", 14, Nx.Text, FontWeight.SemiBold);
+            warningTitle.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(warningTitle, 1);
+            warningHeader.Children.Add(warningTitle);
+            warning.Children.Add(warningHeader);
             warning.Children.Add(Nx.Label(
                 "Бесплатные подписки публикуются сторонними авторами. Tornex не владеет этими серверами, не контролирует их операторов и не гарантирует доступность, конфиденциальность или безопасность. Добавляйте только те источники, которым доверяете. Не передавайте через неизвестные узлы пароли, платёжные данные и другую чувствительную информацию; используйте HTTPS и сквозное шифрование. Ответственность за выбор и использование сторонней подписки несёт пользователь.",
                 12, Nx.Muted, wrap: true));
@@ -1679,6 +2065,7 @@ public sealed partial class MainWindow : Window
                 var ownerHeader = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
                 ownerHeader.Children.Add(Nx.Label(ownerGroup.Key, 18, Nx.Text, FontWeight.Bold));
                 var repoCount = Nx.Pill($"{ownerGroup.Count()} репозитор.", Nx.Violet);
+                repoCount.VerticalAlignment = VerticalAlignment.Center;
                 Grid.SetColumn(repoCount, 1); ownerHeader.Children.Add(repoCount);
                 ownerStack.Children.Add(ownerHeader);
 
@@ -1696,11 +2083,11 @@ public sealed partial class MainWindow : Window
                     folderIcon.Margin = new Thickness(0, 0, 9, 0);
                     folderIcon.VerticalAlignment = VerticalAlignment.Center;
                     repoHeader.Children.Add(folderIcon);
-                    var repoTitle = new StackPanel { Spacing = 3 };
+                    var repoTitle = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
                     repoTitle.Children.Add(Nx.Label(profile.Repository.Split('/').LastOrDefault() ?? profile.Repository, 14, Nx.Text, FontWeight.Bold));
                     repoTitle.Children.Add(Nx.Label(profile.Repository, 10, Nx.Muted, wrap: true));
                     Grid.SetColumn(repoTitle, 1); repoHeader.Children.Add(repoTitle);
-                    var sourceCount = Nx.Pill($"{profile.Feeds.Count}", Nx.Green);
+                    var sourceCount = StoreCountBadge(profile.Feeds.Count);
                     Grid.SetColumn(sourceCount, 2); repoHeader.Children.Add(sourceCount);
                     repoStack.Children.Add(repoHeader);
                     repoStack.Children.Add(Nx.Label(profile.Description, 11, Nx.Muted, wrap: true));
@@ -1746,7 +2133,7 @@ public sealed partial class MainWindow : Window
                                 var importing = string.Equals(_storeImportingUrl, feed.Url, StringComparison.OrdinalIgnoreCase);
                                 feedAction = Nx.GhostButton(
                                     importing ? "Проверяем…" : "Добавить",
-                                    () => { _ = ImportStoreFeedAsync(feed.Title, feed.Url); },
+                                    () => { _ = ImportStoreFeedAsync($"{profile.Owner} · {feed.Title}", feed.Url); },
                                     icon: Nx.Icons.Add,
                                     enabled: _storeImportingUrl is null && !_busy,
                                     loading: importing);
@@ -1995,24 +2382,35 @@ public sealed partial class MainWindow : Window
         var settings = _snapshot.Settings;
         if (_settingsSection == "overview")
         {
-            _pageHost.Children.Add(Heading("Настройки", "Все параметры клиента в единой структуре, как в Android-версии"));
-            _pageHost.Children.Add(SettingsLink("Трафик и движок", "DNS, TUN, локальный прокси, multiplex и фрагментация", Nx.Icons.Router, "traffic"));
-            _pageHost.Children.Add(SettingsLink("Проверка задержки", "Метод и таймаут проверки серверов", Nx.Icons.Speed, "ping"));
-            _pageHost.Children.Add(SettingsLink("Статистика", "Состояние сессии, профили и объём данных", Nx.Icons.Speed, "statistics"));
-            _pageHost.Children.Add(SettingsLink("Настройки приложения", "Тема, интерфейс, поведение при запуске и подключении", Nx.Icons.Settings, "app"));
-            _pageHost.Children.Add(SettingsLink("URL-схемы и импорт", "Импорт конфигураций, файлов и ссылок в Windows", Nx.Icons.Public, "url"));
-            _pageHost.Children.Add(SettingsLink("Правила трафика", "Пресеты, QUIC и обработка UDP", Nx.Icons.Tune, "traffic-rules"));
-            _pageHost.Children.Add(SettingsLink("Пользовательские правила", "Домены, IP/CIDR, порты и процессы Windows", Nx.Icons.FolderOpen, "route-rules"));
-            _pageHost.Children.Add(SettingsLink("Rule-set и георесурсы", "Удалённые списки правил sing-box", Nx.Icons.Public, "geo"));
+            _pageHost.Children.Add(Heading("Настройки", "Параметры Tornex и управления VPN"));
+            _pageHost.Children.Add(SectionTitle("ПАРАМЕТРЫ"));
+            _pageHost.Children.Add(SettingsLink("Настройки трафика и ядра", "DNS, TUN, транспорт и параметры VPN-движка", Nx.Icons.Router, "traffic"));
+            _pageHost.Children.Add(SettingsLink("Пинг", "Проверка задержки серверов и активного туннеля", Nx.Icons.Speed, "ping"));
+            _pageHost.Children.Add(SettingsLink("Статистика", "Текущая скорость, история трафика и VPN-сеансов", Nx.Icons.Speed, "statistics"));
+            _pageHost.Children.Add(SettingsLink("Настройки приложения", "Поведение клиента, уведомления и оформление", Nx.Icons.Settings, "app"));
+            _pageHost.Children.Add(SettingsLink("Пользовательские правила и маршрутизация", "Домены, IP/CIDR, приложения и правила маршрутов", Nx.Icons.FolderOpen, "route-rules"));
+            _pageHost.Children.Add(SettingsLink("Правила трафика", "Пресеты маршрутизации, QUIC и UDP", Nx.Icons.Tune, "traffic-rules"));
+            _pageHost.Children.Add(SettingsLink("Rule-set и георесурсы", "Удалённые наборы правил sing-box", Nx.Icons.Public, "geo"));
+            _pageHost.Children.Add(SettingsLink("URL-схемы и команды", "Импорт конфигураций и внешнее управление", Nx.Icons.Public, "url"));
+            _pageHost.Children.Add(SettingsLink("Журнал и диагностика", "Уровень логирования, хранение и просмотр журналов", Nx.Icons.FolderOpen, "logs"));
+            _pageHost.Children.Add(SectionTitle("РЕЗЕРВНАЯ КОПИЯ"));
+            _pageHost.Children.Add(SettingsLink("Резервная копия", "Экспорт и восстановление профилей и подписок", Nx.Icons.Lock, "backup"));
+            // Системные страницы остаются отдельными, поскольку аналога Android API в Windows нет.
+            _pageHost.Children.Add(SectionTitle("СИСТЕМА WINDOWS"));
             _pageHost.Children.Add(SettingsLink("Защита Windows", "WFP Kill Switch и блокировка трафика вне VPN", Nx.Icons.Shield, "security"));
-            _pageHost.Children.Add(SettingsLink("Журналы", "Уровень логирования, срок хранения и журнал приложения/ядра", Nx.Icons.FolderOpen, "logs"));
-            _pageHost.Children.Add(SettingsLink("Резервная копия", "Зашифрованный экспорт и восстановление .nxb", Nx.Icons.Lock, "backup"));
-            _pageHost.Children.Add(SettingsLink("Разрешения Windows", "Права администратора и системный TUN-адаптер", Nx.Icons.Shield, "permissions"));
-            _pageHost.Children.Add(SettingsLink("О программе", "Версия, движок и сведения о совместимости", Nx.Icons.Settings, "about"));
+            _pageHost.Children.Add(SettingsLink("Разрешения Windows", "Права администратора, ядро и системные компоненты", Nx.Icons.Shield, "permissions"));
+            _pageHost.Children.Add(SectionTitle("О ПРОГРАММЕ"));
+            _pageHost.Children.Add(SettingsLink("О программе", "Версия Tornex и сведения о платформе", Nx.Icons.Settings, "about"));
             return;
         }
 
-        _pageHost.Children.Add(ActionButton("‹  Все настройки", () => { _settingsSection = "overview"; RenderCurrentPage(); }, false));
+        _pageHost.Children.Add(ActionButton("‹  Все настройки", () =>
+        {
+            CaptureCurrentPageUiState();
+            _settingsSection = "overview";
+            _snapshot.Settings.WindowsLastSettingsSection = _settingsSection;
+            RenderCurrentPage();
+        }, false));
         switch (_settingsSection)
         {
             case "traffic": BuildTrafficSettings(settings); break;
@@ -2046,7 +2444,13 @@ public sealed partial class MainWindow : Window
         var chevron = Nx.Icon(Nx.Icons.ChevronRight, Nx.Muted, 20);
         chevron.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(chevron, 2); grid.Children.Add(chevron);
-        return Nx.Card(grid, onClick: () => { _settingsSection = section; RenderCurrentPage(); }, padding: 14);
+        return Nx.Card(grid, onClick: () =>
+        {
+            CaptureCurrentPageUiState();
+            _settingsSection = section;
+            _snapshot.Settings.WindowsLastSettingsSection = section;
+            RenderCurrentPage();
+        }, padding: 14);
     }
 
     private StackPanel SettingsSection(string title, string subtitle)
@@ -2134,6 +2538,7 @@ public sealed partial class MainWindow : Window
                 await _engine.DisconnectAsync();
                 await _engine.ConnectAsync(selected, _snapshot.Settings);
                 _messageLine.Text = title + ": параметры применены, VPN переподключён.";
+                ShowToast(title + ": настройки применены, VPN переподключён.");
             }
             catch (Exception ex)
             {
@@ -2148,11 +2553,12 @@ public sealed partial class MainWindow : Window
             return;
         }
         _messageLine.Text = title + ": " + message;
+        ShowToast(title + ": " + message);
     }
 
     private void BuildTrafficSettings(AppSettings settings)
     {
-        var root = SettingsSection("Трафик и движок", "Параметры DNS, Windows TUN и дополнительных сетевых функций");
+        var root = SettingsSection("Настройки трафика и ядра", "Параметры DNS, Windows TUN и дополнительных сетевых функций");
         var dns = new StackPanel { Spacing = 10 };
         dns.Children.Add(SectionTitle("DNS"));
         dns.Children.Add(SettingsChoice("DNS-провайдер", ["cloudflare", "google", "quad9"], settings.DnsMode, async v => { settings.DnsMode = v; await SaveSettingsAndNotify("DNS"); }));
@@ -2307,7 +2713,7 @@ public sealed partial class MainWindow : Window
 
     private void BuildPingSettings(AppSettings settings)
     {
-        var root = SettingsSection("Проверка задержки", "Метод измерения, тайм-аут и проверка активного туннеля");
+        var root = SettingsSection("Пинг", "Метод измерения, тайм-аут и проверка активного туннеля");
         var stack = new StackPanel { Spacing = 10 };
         stack.Children.Add(SectionTitle("ТИП ПРОВЕРКИ"));
         stack.Children.Add(SettingsChoice("Метод", ["tcp", "icmp", "proxy_get", "proxy_head"], settings.PingMethod, async value =>
@@ -2368,7 +2774,7 @@ public sealed partial class MainWindow : Window
 
     private void BuildStatisticsSettings()
     {
-        var root = SettingsSection("Историческая статистика", "Локальная история VPN-сеансов и трафика · хранение до 90 дней");
+        var root = SettingsSection("Статистика", "Локальная история VPN-сеансов и трафика · хранение до 90 дней");
         var samples = _historySnapshot.Samples.OrderBy(x => x.At).ToList();
         var sessions = _historySnapshot.Sessions.OrderByDescending(x => x.StartedAt).ToList();
         var cutoff = DateTimeOffset.UtcNow.AddDays(-30);
@@ -2430,81 +2836,97 @@ public sealed partial class MainWindow : Window
 
     private void BuildApplicationSettings(AppSettings settings)
     {
-        var root = SettingsSection("Настройки приложения", "Поведение клиента и оформление интерфейса");
-        var appearance = new StackPanel { Spacing = 10 };
-        appearance.Children.Add(SectionTitle("ОФОРМЛЕНИЕ"));
-        appearance.Children.Add(SettingsChoice("Тема", ["dark", "light", "system", "green", "dendi", "amoled"], settings.ThemeMode, async v =>
-        {
-            settings.ThemeMode = v; ApplyThemeFromSettings(); await SaveSettingsAndNotify("Тема"); RenderCurrentPage();
-        }));
-        appearance.Children.Add(SettingsChoice("Стиль кнопки подключения", ["classic", "compact"], settings.ConnectionStyle, async v => { settings.ConnectionStyle = v; await SaveSettingsAndNotify("Интерфейс"); RenderCurrentPage(); }));
-        appearance.Children.Add(SettingsChoice("Размер текста", ["0.85", "0.90", "0.95", "1.00", "1.05", "1.10", "1.15", "1.20", "1.25", "1.30"], settings.UiFontScale.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture), async v =>
-        {
-            if (double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var scale))
-                settings.UiFontScale = Math.Clamp(scale, 0.85, 1.30);
-            ApplyThemeFromSettings();
-            await SaveSettingsAndNotify("Размер текста");
-            RenderCurrentPage();
-        }));
-        appearance.Children.Add(SettingToggle("Закреплять кнопку подключения", "Отображать кнопку подключения на главном экране в закреплённой области.", settings.PinConnectionButton, async v => { settings.PinConnectionButton = v; await SaveSettingsAndNotify("Интерфейс"); }));
-        appearance.Children.Add(SettingToggle("Показывать монитор памяти", "Показывать текущую рабочую память процесса Tornex на главном экране.", settings.ShowMemoryMonitor, async v => { settings.ShowMemoryMonitor = v; await SaveSettingsAndNotify("Интерфейс"); RenderCurrentPage(); }));
-        appearance.Children.Add(SettingToggle("Динамический цвет Windows (аналог Material You)", "Использовать системный цвет выделения Windows как основной акцент Tornex. Android берёт палитру из обоев, Windows предоставляет системный акцент.", settings.MaterialYouEnabled, async v => { settings.MaterialYouEnabled = v; ApplyThemeFromSettings(); await SaveSettingsAndNotify("Цветовая схема"); RenderCurrentPage(); }));
-        appearance.Children.Add(Nx.Label("Виброотклик Android сохраняется при импорте/экспорте настроек, но обычные устройства Windows не предоставляют универсальный API вибрации для мыши и клавиатуры. На экране ПК эта аппаратная функция не эмулируется звуком.", 10, Nx.Muted, wrap: true));
-        appearance.Children.Add(SettingToggle("Прокручивать длинные названия", "Включить прокрутку длинных названий профилей вместо обрезки.", settings.ScrollLongNames, async v => { settings.ScrollLongNames = v; await SaveSettingsAndNotify("Интерфейс"); }));
-        appearance.Children.Add(SettingToggle("Не выключать экран при активном VPN", "Пока окно Tornex активно и VPN подключён, Windows не будет выключать дисплей по таймеру простоя.", settings.KeepScreenOnWhileConnected, async v => { settings.KeepScreenOnWhileConnected = v; await SaveSettingsAndNotify("Интерфейс"); UpdateDisplayAwakeRequest(); }));
-        root.Children.Add(Card(appearance));
+        var root = SettingsSection("Настройки приложения", "Поведение Tornex и отображение интерфейса");
 
         var behaviour = new StackPanel { Spacing = 10 };
-        behaviour.Children.Add(SectionTitle("ПОВЕДЕНИЕ"));
-        behaviour.Children.Add(SettingToggle("Сворачивать в системный трей", "При закрытии окна оставлять Tornex и активный VPN в области уведомлений Windows. Команда «Выход» в меню трея завершает приложение.", settings.MinimizeToTray, async v => { settings.MinimizeToTray = v; await SaveSettingsAndNotify("Поведение"); }));
-        behaviour.Children.Add(SettingToggle("Показывать скорость в уведомлении", "На Windows эквивалент постоянного уведомления Android — подсказка и строка состояния в системном трее. Показывать текущие входящую и исходящую скорости.", settings.ShowSpeedInNotification, async v => { settings.ShowSpeedInNotification = v; await SaveSettingsAndNotify("Поведение"); UpdateTrayMenu(); }));
-        behaviour.Children.Add(SettingToggle("Автоматическое переподключение", "Перезапускать sing-box после неожиданного завершения ядра.", settings.AutoReconnect, async v => { settings.AutoReconnect = v; await SaveSettingsAndNotify("Поведение"); }));
-        behaviour.Children.Add(SettingToggle("Подключаться при запуске", "Автоматически запускать VPN после открытия клиента.", settings.AutoConnectOnLaunch, async v => { settings.AutoConnectOnLaunch = v; await SaveSettingsAndNotify("Поведение"); }));
-        behaviour.Children.Add(SettingToggle("Подключаться к последнему выбранному серверу", "При выключении настройки выбирается первый доступный сервер в списке.", settings.ConnectToLastUsed, async v => { settings.ConnectToLastUsed = v; await SaveSettingsAndNotify("Поведение"); }));
-        behaviour.Children.Add(SettingToggle("Фильтровать профили по текущей сети", "Учитывать теги WIFI для Wi-Fi и LTE/MOBILE для мобильного подключения. Для Ethernet и неизвестного типа сети показываются все профили.", settings.FilterProfilesByNetwork, async v => { settings.FilterProfilesByNetwork = v; await SaveSettingsAndNotify("Поведение"); RenderCurrentPage(); }));
-        behaviour.Children.Add(SettingToggle("Автоматически переподключать VPN после изменения параметров", "Перезапускать активный sing-box при изменении DNS, TUN, правил и сетевых параметров.", settings.RestartOnSettingsChange, async v => { settings.RestartOnSettingsChange = v; await SaveSettingsAndNotify("Поведение"); }));
-        behaviour.Children.Add(SettingToggle("Подтверждать удаление", "Запрашивать подтверждение перед удалением профиля или подписки.", settings.ConfirmDelete, async v => { settings.ConfirmDelete = v; await SaveSettingsAndNotify("Поведение"); }));
-        behaviour.Children.Add(SettingToggle("Обновлять подписки при запуске", "Запрашивать обновления для включённых подписок после старта.", settings.AutoRefreshOnLaunch, async v => { settings.AutoRefreshOnLaunch = v; await SaveSettingsAndNotify("Подписки"); }));
-        behaviour.Children.Add(SettingToggle("Проверять серверы при запуске", "После обновления подписок проверять доступные серверы. Для Proxy GET/HEAD проверка отдельных узлов выполняется по TCP; HTTP-проверка активного туннеля доступна отдельно.", settings.PingOnLaunch, async v => { settings.PingOnLaunch = v; await SaveSettingsAndNotify("Проверка"); }));
-        behaviour.Children.Add(SettingToggle("Автообновление по расписанию", "Обновлять включённые подписки, пока Tornex запущен. Приложение должно оставаться открытым.", settings.AutoRefreshSubscriptions, async v => { settings.AutoRefreshSubscriptions = v; _lastAutoRefreshCheckUtc = DateTimeOffset.MinValue; await SaveSettingsAndNotify("Подписки"); }));
-        behaviour.Children.Add(SettingToggle("Показывать сообщение об успешном обновлении", "Отображать результат автообновления в строке состояния Tornex.", settings.NotifyOnSubscriptionUpdate, async v => { settings.NotifyOnSubscriptionUpdate = v; await SaveSettingsAndNotify("Подписки"); }));
-        behaviour.Children.Add(SettingToggle("Отправлять HWID в Cookie", "Передавать случайный ID установки в Cookie HWID только при явном согласии.", settings.SendHwidInCookie, async v => { settings.SendHwidInCookie = v; await SaveSettingsAndNotify("Подписки"); }));
-        behaviour.Children.Add(SettingToggle("Разрешать небезопасные TLS-сертификаты подписок", "Отключает проверку сертификатов при загрузке подписок. Используйте только для доверенного источника.", settings.AllowInsecureSubscriptionCertificates, async v => { settings.AllowInsecureSubscriptionCertificates = v; await SaveSettingsAndNotify("Подписки"); }));
+        behaviour.Children.Add(SectionTitle("ПОВЕДЕНИЕ И ЗАПУСК"));
+        behaviour.Children.Add(SettingToggle("Автоподключение при запуске", "Подключиться к выбранному профилю после открытия Tornex. Это не гарантирует запуск приложения после перезагрузки Windows.", settings.AutoConnectOnLaunch, async v => { settings.AutoConnectOnLaunch = v; await SaveSettingsAndNotify("Поведение"); }));
+        behaviour.Children.Add(SettingToggle("Перезапуск после изменения настроек", "Перестроить конфигурацию и переподключиться, если VPN был активен.", settings.RestartOnSettingsChange, async v => { settings.RestartOnSettingsChange = v; await SaveSettingsAndNotify("Поведение"); }));
+        behaviour.Children.Add(SettingToggle("Автоматическое переподключение", "Повторно запускать VPN-ядро после его неожиданного завершения.", settings.AutoReconnect, async v => { settings.AutoReconnect = v; await SaveSettingsAndNotify("Поведение"); }));
+        behaviour.Children.Add(SettingToggle("Подключаться к последнему выбранному серверу", "Использовать последний выбранный профиль. При отключении выбирается доступный профиль по умолчанию.", settings.ConnectToLastUsed, async v => { settings.ConnectToLastUsed = v; await SaveSettingsAndNotify("Поведение"); }));
+        behaviour.Children.Add(SettingToggle("Подтверждать удаление", "Запрашивать подтверждение перед удалением конфигурации, сервера или подписки.", settings.ConfirmDelete, async v => { settings.ConfirmDelete = v; await SaveSettingsAndNotify("Поведение"); }));
+        behaviour.Children.Add(SettingToggle("Прокрутка длинных названий", "Разрешить отображение длинных названий серверов без обрезки.", settings.ScrollLongNames, async v => { settings.ScrollLongNames = v; await SaveSettingsAndNotify("Интерфейс"); RenderCurrentPage(); }));
+        behaviour.Children.Add(SettingToggle("Фильтрация профилей по типу сети", "Профили с меткой WIFI показываются в Wi-Fi; LTE/MOBILE — в мобильной сети. Профили без метки остаются видимыми.", settings.FilterProfilesByNetwork, async v => { settings.FilterProfilesByNetwork = v; await SaveSettingsAndNotify("Поведение"); RenderCurrentPage(); }));
         root.Children.Add(Card(behaviour));
 
-        var sub = new StackPanel { Spacing = 10 };
-        sub.Children.Add(SectionTitle("ОБНОВЛЕНИЕ ПОДПИСОК"));
+        var notifications = new StackPanel { Spacing = 10 };
+        notifications.Children.Add(SectionTitle("УВЕДОМЛЕНИЯ И ФОНОВАЯ РАБОТА"));
+        notifications.Children.Add(SettingToggle("Показывать скорость в уведомлении", "Показывать входящую и исходящую скорость в статусе и подсказке системного трея Windows.", settings.ShowSpeedInNotification, async v => { settings.ShowSpeedInNotification = v; await SaveSettingsAndNotify("Уведомления"); UpdateTrayMenu(); }));
+        notifications.Children.Add(SettingToggle("Скрывать в системный трей", "Кнопка закрытия скрывает TornexVPN в системный трей. Для полного выхода используйте пункт «Выход из TornexVPN» в меню значка.", settings.MinimizeToTray, async v => { settings.MinimizeToTray = v; await SaveSettingsAndNotify("Фоновая работа"); }));
+        notifications.Children.Add(SettingToggle("Не выключать экран при активном VPN", "Пока VPN подключён и приложение работает, Windows не будет выключать дисплей по таймеру простоя.", settings.KeepScreenOnWhileConnected, async v => { settings.KeepScreenOnWhileConnected = v; await SaveSettingsAndNotify("Экран"); UpdateDisplayAwakeRequest(); }));
+        notifications.Children.Add(Nx.Label("В Windows роль Android foreground service выполняет системный трей. Автозапуск после перезагрузки Windows настраивается отдельно средствами операционной системы.", 11, Nx.Muted, wrap: true));
+        root.Children.Add(Card(notifications));
+
+        var subscriptions = new StackPanel { Spacing = 10 };
+        subscriptions.Children.Add(SectionTitle("ОБНОВЛЕНИЕ ПОДПИСОК"));
+        subscriptions.Children.Add(SettingToggle("Обновлять подписки при запуске", "Запрашивать обновления для включённых подписок после старта приложения.", settings.AutoRefreshOnLaunch, async v => { settings.AutoRefreshOnLaunch = v; await SaveSettingsAndNotify("Подписки"); }));
+        subscriptions.Children.Add(SettingToggle("Автообновление по расписанию", "Обновлять включённые подписки с заданным интервалом, пока Tornex запущен.", settings.AutoRefreshSubscriptions, async v => { settings.AutoRefreshSubscriptions = v; _lastAutoRefreshCheckUtc = DateTimeOffset.MinValue; await SaveSettingsAndNotify("Подписки"); }));
+        subscriptions.Children.Add(SettingToggle("Показывать сообщение об успешном обновлении", "Показывать результат обновления подписок в строке состояния Tornex.", settings.NotifyOnSubscriptionUpdate, async v => { settings.NotifyOnSubscriptionUpdate = v; await SaveSettingsAndNotify("Подписки"); }));
+        subscriptions.Children.Add(SettingToggle("Отправлять HWID в Cookie", "Передавать случайный идентификатор установки в Cookie HWID только при явном согласии.", settings.SendHwidInCookie, async v => { settings.SendHwidInCookie = v; await SaveSettingsAndNotify("Подписки"); }));
+        subscriptions.Children.Add(SettingToggle("Разрешать небезопасные TLS-сертификаты", "Отключает проверку сертификатов при загрузке подписок. Используйте только для доверенного источника.", settings.AllowInsecureSubscriptionCertificates, async v => { settings.AllowInsecureSubscriptionCertificates = v; await SaveSettingsAndNotify("Подписки"); }));
         var interval = SettingsInput(Math.Clamp(settings.SubscriptionRefreshIntervalMinutes / 60, 1, 730).ToString(), "24");
         var timeout = SettingsInput(settings.SubscriptionTimeoutSeconds.ToString(), "15");
         var agent = SettingsInput(settings.SubscriptionUserAgent, "TornexVPN/1.1.1 Windows"); agent.MaxLength = 256;
-        sub.Children.Add(Nx.Label("Общий интервал автообновления, часов (1–730)", 11, Nx.Muted)); sub.Children.Add(interval);
-        sub.Children.Add(Nx.Label("Для отдельной подписки можно задать собственный интервал в её редакторе. Он имеет приоритет над общим.", 10, Nx.Muted, wrap: true));
-        sub.Children.Add(Nx.Label("Таймаут запроса, секунд", 11, Nx.Muted)); sub.Children.Add(timeout);
-        sub.Children.Add(Nx.Label("User-Agent", 11, Nx.Muted)); sub.Children.Add(agent);
-        sub.Children.Add(ActionButton("Сохранить настройки подписок", async () =>
+        subscriptions.Children.Add(Nx.Label("Интервал автообновления, часов (1–730)", 11, Nx.Muted)); subscriptions.Children.Add(interval);
+        subscriptions.Children.Add(Nx.Label("Тайм-аут запроса, секунд (5–60)", 11, Nx.Muted)); subscriptions.Children.Add(timeout);
+        subscriptions.Children.Add(Nx.Label("User-Agent", 11, Nx.Muted)); subscriptions.Children.Add(agent);
+        subscriptions.Children.Add(ActionButton("Сохранить параметры подписок", async () =>
         {
             if (!int.TryParse(interval.Text, out var i) || i is < 1 or > 730)
             {
-                await ShowMessageAsync("Некорректный интервал", "Введите целое число от 1 до 730 часов.");
-                return;
+                await ShowMessageAsync("Некорректный интервал", "Введите целое число от 1 до 730 часов."); return;
             }
-            settings.SubscriptionRefreshIntervalMinutes = i * 60;
             if (!int.TryParse(timeout.Text, out var t) || t is < 5 or > 60)
             {
-                await ShowMessageAsync("Некорректный тайм-аут", "Введите целое число от 5 до 60 секунд.");
-                return;
+                await ShowMessageAsync("Некорректный тайм-аут", "Введите целое число от 5 до 60 секунд."); return;
             }
+            settings.SubscriptionRefreshIntervalMinutes = i * 60;
             settings.SubscriptionTimeoutSeconds = t;
             settings.SubscriptionUserAgent = string.IsNullOrWhiteSpace(agent.Text) ? "TornexVPN/1.1.1 Windows" : agent.Text.Trim().Replace("\r", " ").Replace("\n", " ");
             await SaveSettingsAndNotify("Подписки");
         }, true));
-        root.Children.Add(Card(sub));
+        root.Children.Add(Card(subscriptions));
+
+        var diagnostics = new StackPanel { Spacing = 10 };
+        diagnostics.Children.Add(SectionTitle("ПРОВЕРКА ПРИ ЗАПУСКЕ"));
+        diagnostics.Children.Add(SettingToggle("Проверять серверы при запуске", "После запуска обновить задержку доступных серверов.", settings.PingOnLaunch, async v => { settings.PingOnLaunch = v; await SaveSettingsAndNotify("Проверка"); }));
+        diagnostics.Children.Add(SettingToggle("Проверять серверы при автовыборе", "Измерять доступность узлов при автоматическом выборе сервера.", settings.AutoPingServers, async v => { settings.AutoPingServers = v; await SaveSettingsAndNotify("Проверка"); }));
+        root.Children.Add(Card(diagnostics));
+
+        var appearance = new StackPanel { Spacing = 10 };
+        appearance.Children.Add(SectionTitle("ТЕМА И ОФОРМЛЕНИЕ"));
+        appearance.Children.Add(SettingsChoice("Тема интерфейса", ["dark", "light", "system", "green", "dendi", "amoled"], settings.ThemeMode, async v =>
+        {
+            settings.ThemeMode = v; ApplyThemeFromSettings(); await SaveSettingsAndNotify("Тема"); RenderCurrentPage();
+        }));
+        appearance.Children.Add(SettingsChoice("Размер текста", ["0.85", "0.90", "0.95", "1.00", "1.05", "1.10", "1.15", "1.20", "1.25", "1.30"], settings.UiFontScale.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture), async v =>
+        {
+            if (double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var scale)) settings.UiFontScale = Math.Clamp(scale, 0.85, 1.30);
+            ApplyThemeFromSettings(); await SaveSettingsAndNotify("Размер текста"); RenderCurrentPage();
+        }));
+        appearance.Children.Add(SettingsChoice("Стиль кнопки подключения", ["classic", "compact"], settings.ConnectionStyle, async v => { settings.ConnectionStyle = v; await SaveSettingsAndNotify("Интерфейс"); RenderCurrentPage(); }));
+        appearance.Children.Add(SettingToggle("Закреплять кнопку подключения", "Отображать кнопку подключения в закреплённой области главного экрана.", settings.PinConnectionButton, async v => { settings.PinConnectionButton = v; await SaveSettingsAndNotify("Интерфейс"); }));
+        appearance.Children.Add(SettingToggle("Показывать монитор памяти", "Показывать объём рабочей памяти процесса Tornex на главном экране.", settings.ShowMemoryMonitor, async v => { settings.ShowMemoryMonitor = v; await SaveSettingsAndNotify("Интерфейс"); RenderCurrentPage(); }));
+        appearance.Children.Add(SettingToggle("Динамический цвет Windows", "Использовать системный цвет выделения Windows как акцент интерфейса (аналог Material You).", settings.MaterialYouEnabled, async v => { settings.MaterialYouEnabled = v; ApplyThemeFromSettings(); await SaveSettingsAndNotify("Цветовая схема"); RenderCurrentPage(); }));
+        appearance.Children.Add(Nx.Label("Android использует виброотклик устройства. На обычном ПК нет универсального системного API вибрации мыши и клавиатуры, поэтому функция не имитируется звуком.", 11, Nx.Muted, wrap: true));
+        root.Children.Add(Card(appearance));
+
+        var retention = new StackPanel { Spacing = 8 };
+        retention.Children.Add(SectionTitle("ХРАНЕНИЕ ЖУРНАЛА"));
+        retention.Children.Add(SettingsChoice("Срок хранения событий приложения", ["0", "1", "6", "24", "168"], settings.LogRetentionHours.ToString(), async v =>
+        {
+            if (int.TryParse(v, out var hours)) settings.LogRetentionHours = hours;
+            StartupLog.SetRetentionHours(settings.LogRetentionHours);
+            await SaveSettingsAndNotify("Журналы");
+        }));
+        retention.Children.Add(Nx.Label("Срок ограничивает хранимые события приложения. Журнал ядра sing-box настраивается на отдельной странице диагностики.", 11, Nx.Muted, wrap: true));
+        root.Children.Add(Card(retention));
         _pageHost.Children.Add(root);
     }
 
     private void BuildUrlSettings()
     {
-        var root = SettingsSection("URL-схемы и импорт", "Внешний импорт и команды управления — эквивалент Android intent/deep-link");
+        var root = SettingsSection("Схемы URL и команды", "Внешний импорт и команды управления — эквивалент Android intent/deep-link");
         root.Children.Add(Card(Nx.Column(8,
             Nx.Label("Импорт из Windows", 14, Nx.Text, FontWeight.SemiBold),
             Nx.Label("При регистрации URL-обработчиков Windows сможет открывать в Tornex ссылки профилей, HTTPS-подписки, rule-set, маршруты и команды управления. Также можно импортировать конфигурацию из буфера обмена или файла.", 12, Nx.Muted, wrap: true),
@@ -2614,7 +3036,7 @@ public sealed partial class MainWindow : Window
 
     private void BuildCustomRouteSettings(AppSettings settings)
     {
-        var root = SettingsSection("Пользовательские правила", "Раздельные списки доменов, IP/CIDR и исполняемых файлов Windows");
+        var root = SettingsSection("Пользовательские правила и маршрутизация", "Раздельные списки доменов, IP/CIDR и исполняемых файлов Windows");
         root.Children.Add(Card(Nx.Label("Вместо Android package name используются имена процессов Windows, например chrome.exe или telegram.exe. В режиме «Только выбранные» укажите хотя бы один процесс.", 12, Nx.Muted, wrap: true)));
         var mode = SettingsChoice("Область применения VPN", ["all", "include", "exclude"], settings.RoutingMode, async v => { settings.RoutingMode = v; await SaveSettingsAndNotify("Маршрутизация"); RenderCurrentPage(); });
         root.Children.Add(Card(mode));
@@ -2798,7 +3220,7 @@ public sealed partial class MainWindow : Window
     private void BuildLogSettings(AppSettings settings)
     {
         StartupLog.SetRetentionHours(settings.LogRetentionHours);
-        var root = SettingsSection("Журналы", "Диагностика работы VPN-ядра и приложения");
+        var root = SettingsSection("Журнал и диагностика", "Диагностика работы VPN-ядра и приложения");
         var stack = new StackPanel { Spacing = 10 };
         stack.Children.Add(SettingsChoice("Уровень логирования sing-box", ["trace", "debug", "info", "warn", "error", "fatal", "panic"], settings.LogLevel, async v => { settings.LogLevel = v; await SaveSettingsAndNotify("Журналы"); }));
         stack.Children.Add(SettingsChoice("Хранить журнал приложения", ["0", "1", "6", "24", "168"], settings.LogRetentionHours.ToString(), async v =>
@@ -3002,6 +3424,12 @@ public sealed partial class MainWindow : Window
         return (Card(stack), input);
     }
 
+    private static IReadOnlyList<WindowsProcessEntry> EnumerateWindowsProcessCatalog()
+    {
+        if (!OperatingSystem.IsWindows()) return [];
+        return WindowsProcessCatalog.Enumerate();
+    }
+
     private async Task ShowProcessPickerAsync(TextBox target)
     {
         if (!OperatingSystem.IsWindows())
@@ -3013,7 +3441,7 @@ public sealed partial class MainWindow : Window
         IReadOnlyList<WindowsProcessEntry> entries;
         try
         {
-            entries = await Task.Run(() => WindowsProcessCatalog.Enumerate());
+            entries = await Task.Run(() => EnumerateWindowsProcessCatalog());
         }
         catch (Exception ex)
         {
@@ -3101,7 +3529,7 @@ public sealed partial class MainWindow : Window
         IReadOnlyList<WindowsProcessEntry> entries;
         try
         {
-            entries = await Task.Run(() => WindowsProcessCatalog.Enumerate());
+            entries = await Task.Run(() => EnumerateWindowsProcessCatalog());
         }
         catch (Exception ex)
         {
@@ -3222,6 +3650,24 @@ public sealed partial class MainWindow : Window
     private Control SettingToggle(string title, string description, bool initial, Func<bool, Task> changed) =>
         Nx.SwitchRow(title, description, initial, value => _ = changed(value));
 
+    private void RunUiAction(Func<Task> action, string operation)
+    {
+        _ = RunUiActionAsync(action, operation);
+    }
+
+    private async Task RunUiActionAsync(Func<Task> action, string operation)
+    {
+        try
+        {
+            await action();
+        }
+        catch (Exception ex)
+        {
+            StartupLog.Write(operation + " завершено с ошибкой.", ex);
+            ShowToast(operation + ": " + ex.Message, isError: true);
+        }
+    }
+
     private static Control MiniActionButton(string glyph, Action onClick, Color tint, double size = 30)
     {
         var button = new Button
@@ -3294,8 +3740,12 @@ public sealed partial class MainWindow : Window
     private void SelectNode(NodeProfile node)
     {
         _snapshot.SelectedNodeId = node.Id;
+        _focusedNodeId = node.Id;
+        _focusedSubscriptionId = node.SubscriptionId ??
+            _snapshot.Subscriptions.FirstOrDefault(sub => sub.NodeIds.Contains(node.Id, StringComparer.Ordinal))?.Id;
         _ = SaveSnapshotAsync();
         RenderCurrentPage();
+        ShowToast($"Выбран сервер: {node.Name}");
     }
 
     private void ToggleFavorite(NodeProfile node)
@@ -3303,6 +3753,7 @@ public sealed partial class MainWindow : Window
         node.Favorite = !node.Favorite;
         _ = SaveSnapshotAsync();
         RenderCurrentPage();
+        ShowToast(node.Favorite ? "Сервер добавлен в избранное" : "Сервер удалён из избранного");
     }
 
     private void RemoveSubscription(SubscriptionProfile subscription)
@@ -3312,9 +3763,40 @@ public sealed partial class MainWindow : Window
             node.SubscriptionId = null;
         _ = SaveSnapshotAsync();
         RenderCurrentPage();
+        ShowToast("Подписка удалена");
     }
 
     private void RenderCurrentPage() => Navigate(_page);
+
+    private async Task<bool> EnsureNoCompetingVpnConnectionsAsync()
+    {
+        var activeWindowsVpns = await Task.Run(WindowsVpnConnectionManager.GetActiveRasVpnConnections);
+        if (activeWindowsVpns.Count > 0)
+        {
+            if (!IsVisible || WindowState == Avalonia.Controls.WindowState.Minimized) ShowMainWindow();
+            var names = string.Join("\n", activeWindowsVpns.Select(item => "• " + item.Name));
+            var confirmed = await ConfirmAsync(
+                "Обнаружены другие VPN-подключения",
+                "Перед запуском Tornex нужно отключить активные Windows VPN (RAS):\n\n" + names +
+                "\n\nОтключить их и продолжить?",
+                "Отключить и продолжить");
+            if (!confirmed) return false;
+            await WindowsVpnConnectionManager.DisconnectRasVpnConnectionsAsync(activeWindowsVpns);
+        }
+
+        var thirdPartyAdapters = await Task.Run(WindowsVpnConnectionManager.GetActiveThirdPartyVpnAdapters);
+        if (thirdPartyAdapters.Count > 0)
+        {
+            if (!IsVisible || WindowState == Avalonia.Controls.WindowState.Minimized) ShowMainWindow();
+            var adapters = string.Join("\n", thirdPartyAdapters.Select(item => "• " + item));
+            await ShowMessageAsync(
+                "Обнаружен сторонний VPN-адаптер",
+                adapters + "\n\nЭтот интерфейс принадлежит стороннему VPN-клиенту. Windows не предоставляет безопасной универсальной команды для его отключения: выключите VPN в его собственном приложении, затем повторите подключение Tornex.");
+            return false;
+        }
+
+        return true;
+    }
 
     private async Task ToggleConnectionAsync()
     {
@@ -3323,7 +3805,11 @@ public sealed partial class MainWindow : Window
         {
             _busy = true;
             RenderCurrentPage();
-            try { await _engine.ResumeAsync(); }
+            try
+            {
+                if (await EnsureNoCompetingVpnConnectionsAsync())
+                    await _engine.ResumeAsync();
+            }
             catch (Exception ex) { await ShowMessageAsync("Не удалось возобновить VPN", ex.Message); }
             finally { _busy = false; RenderCurrentPage(); }
             return;
@@ -3357,6 +3843,8 @@ public sealed partial class MainWindow : Window
         RenderCurrentPage();
         try
         {
+            if (!await EnsureNoCompetingVpnConnectionsAsync()) return;
+
             await _engine.ConnectAsync(node, _snapshot.Settings);
             _messageLine.Text = "VPN-ядро запущено.";
         }
@@ -3577,7 +4065,7 @@ public sealed partial class MainWindow : Window
         RenderCurrentPage();
         try
         {
-            await AddSubscriptionAsync(name, url);
+            await AddSubscriptionAsync(name, url, GetStoreDescriptionForUrl(url));
         }
         finally
         {
@@ -3586,7 +4074,58 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task AddSubscriptionAsync(string name, string url)
+    private static (StoreProfileSource Profile, StoreFeed Feed)? FindStoreFeed(string url)
+    {
+        foreach (var profile in StoreCatalog.FreeProfiles)
+        foreach (var feed in profile.Feeds)
+            if (StoreUrlsMatch(url, feed.Url)) return (profile, feed);
+        return null;
+    }
+
+    private static string? GetStoreDescriptionForUrl(string url)
+    {
+        var source = FindStoreFeed(url);
+        return source is { } match
+            ? $"{match.Profile.Description}\nИсточник: {match.Profile.RepositoryUrl}"
+            : null;
+    }
+
+    private bool PopulateKnownStoreDescriptions()
+    {
+        var changed = false;
+        foreach (var subscription in _snapshot.Subscriptions)
+        {
+            var source = FindStoreFeed(subscription.Url);
+            if (source is not { } match) continue;
+
+            var description = $"{match.Profile.Description}\nИсточник: {match.Profile.RepositoryUrl}";
+            if (string.IsNullOrWhiteSpace(subscription.Description))
+            {
+                subscription.Description = description;
+                changed = true;
+            }
+
+            // Match Android's imported title while preserving any name the user has edited.
+            if (string.Equals(subscription.Name, match.Feed.Title, StringComparison.OrdinalIgnoreCase))
+            {
+                subscription.Name = $"{match.Profile.Owner} · {match.Feed.Title}";
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private static bool StoreUrlsMatch(string left, string right)
+    {
+        if (string.Equals(left, right, StringComparison.OrdinalIgnoreCase)) return true;
+        if (!Uri.TryCreate(left, UriKind.Absolute, out var a) || !Uri.TryCreate(right, UriKind.Absolute, out var b)) return false;
+        return string.Equals(a.Scheme, b.Scheme, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(a.AbsolutePath.TrimEnd('/'), b.AbsolutePath.TrimEnd('/'), StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(a.Query, b.Query, StringComparison.Ordinal);
+    }
+
+    private async Task AddSubscriptionAsync(string name, string url, string? description = null)
     {
         try
         {
@@ -3595,6 +4134,7 @@ public sealed partial class MainWindow : Window
             var sub = new SubscriptionProfile
             {
                 Name = name, Url = result.FinalUrl, UpdatedAt = result.DownloadedAt,
+                Description = description ?? string.Empty,
                 Usage = ParseSubscriptionUsage(result.UserInfo), WebPageUrl = ParseSubscriptionWebPageUrl(result.WebPageUrl)
             };
             var remaining = Math.Max(0, 2000 - _snapshot.Nodes.Count);
@@ -3604,6 +4144,9 @@ public sealed partial class MainWindow : Window
             _snapshot.Nodes.AddRange(nodes);
             _snapshot.Subscriptions.Add(sub);
             _snapshot.SelectedNodeId ??= nodes[0].Id;
+            _focusedNodeId = null;
+            _focusedSubscriptionId = sub.Id;
+            _collapsedSubscriptions.Remove(sub.Id);
             await SaveSnapshotAsync();
             _messageLine.Text = $"Подписка {name}: импортировано {nodes.Count} серверов.";
             await ShowMessageAsync("Подписка добавлена", $"Получено серверов: {nodes.Count}.");
@@ -3682,6 +4225,7 @@ public sealed partial class MainWindow : Window
                     node.LastLatencyMs = previous.LastLatencyMs;
                     node.LastProbeStatus = previous.LastProbeStatus;
                     node.LastProbeAt = previous.LastProbeAt;
+                    node.LastTunnelLatencyMs = previous.LastTunnelLatencyMs;
                 }
                 if (oldNodes.Any(old => old.Id == selectedOldId && old.RawConfig.Trim() == node.RawConfig.Trim()))
                     selectedReplacementId = node.Id;
@@ -3871,6 +4415,7 @@ public sealed partial class MainWindow : Window
         _busy = true; RenderCurrentPage();
         try
         {
+            if (!await EnsureNoCompetingVpnConnectionsAsync()) return;
             await _engine.DisconnectAsync();
             await _engine.ConnectAsync(node, _snapshot.Settings);
             _messageLine.Text = "VPN перезапущен.";
@@ -4067,7 +4612,13 @@ public sealed partial class MainWindow : Window
     private async Task ClearProbeResultsAsync()
     {
         _probeSummaries.Clear();
-        foreach (var node in _snapshot.Nodes) { node.LastLatencyMs = null; node.LastProbeStatus = null; node.LastProbeAt = null; }
+        foreach (var node in _snapshot.Nodes)
+        {
+            node.LastLatencyMs = null;
+            node.LastTunnelLatencyMs = null;
+            node.LastProbeStatus = null;
+            node.LastProbeAt = null;
+        }
         await SaveSnapshotAsync(); RenderCurrentPage();
         await ShowMessageAsync("Проверки очищены", "Результаты ping и статусы доступности удалены.");
     }
@@ -4112,8 +4663,11 @@ public sealed partial class MainWindow : Window
     private async Task DeleteAllProfilesAsync()
     {
         if (_snapshot.Nodes.Count == 0 && _snapshot.Subscriptions.Count == 0) return;
-        var confirm = await ChooseAsync("Удалить все серверы и подписки?", ["Удалить всё", "Отмена"]);
-        if (confirm != 0) return;
+        if (_snapshot.Settings.ConfirmDelete)
+        {
+            var confirm = await ConfirmAsync("Удалить все серверы и подписки?", "Все профили и подписки будут удалены без возможности отмены.", "Удалить всё");
+            if (!confirm) return;
+        }
         if (_engineStatus.State is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting)
             await _engine.DisconnectAsync();
         _snapshot.Nodes.Clear(); _snapshot.Subscriptions.Clear(); _snapshot.SelectedNodeId = null; _probeSummaries.Clear();
@@ -4208,8 +4762,9 @@ public sealed partial class MainWindow : Window
                 await ShowNodeQrAsync(node);
                 break;
             case 4:
-                var confirm = await ChooseAsync("Удалить сервер?", ["Удалить", "Отмена"]);
-                if (confirm == 0)
+                var shouldDelete = !_snapshot.Settings.ConfirmDelete ||
+                    await ConfirmAsync("Удалить сервер?", $"Сервер «{node.Name}» будет удалён из списка.", "Удалить");
+                if (shouldDelete)
                 {
                     if (_snapshot.SelectedNodeId == node.Id &&
                         (_engineStatus.State is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting))
@@ -4234,6 +4789,7 @@ public sealed partial class MainWindow : Window
         RenderCurrentPage();
         try
         {
+            if (!await EnsureNoCompetingVpnConnectionsAsync()) return;
             if (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting)
                 await _engine.DisconnectAsync();
             await _engine.ConnectAsync(node, _snapshot.Settings);
@@ -4270,6 +4826,8 @@ public sealed partial class MainWindow : Window
             await ShowMessageAsync("Автовыбор сервера", ex.Message);
             return;
         }
+        if (!await EnsureNoCompetingVpnConnectionsAsync()) return;
+
         _autoSelectRunning = true;
         _autoSelectProgress = 0;
         _autoSelectTotal = candidates.Count;
@@ -4332,6 +4890,7 @@ public sealed partial class MainWindow : Window
 
                         var probe = await ProbeCurrentTunnelHttpWithFallbackAsync(probeSettings);
                         batchSuccesses.Add((node, probe.Milliseconds, probe.Host));
+                        node.LastTunnelLatencyMs = probe.Milliseconds;
                         node.LastProbeStatus = $"Через VPN: HTTPS GET {probe.Milliseconds} мс · ответ от {probe.Host}";
                         node.LastProbeAt = DateTimeOffset.UtcNow;
                         _probeSummaries[node.Id] = node.LastProbeStatus;
@@ -4433,6 +4992,7 @@ public sealed partial class MainWindow : Window
             "https://cp.cloudflare.com/generate_204"
         }.Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.OrdinalIgnoreCase);
         Exception? lastError = null;
+        var timeoutSeconds = Math.Clamp(settings.PingTimeoutSeconds, 1, 6);
         foreach (var url in urls)
         {
             try
@@ -4443,15 +5003,20 @@ public sealed partial class MainWindow : Window
 
                 var probeSettings = settings.Clone();
                 probeSettings.PingTestUrl = uri.AbsoluteUri;
-                probeSettings.PingMethod = "proxy_get";
-                probeSettings.PingMode = "default";
-                probeSettings.PingTimeoutSeconds = 4;
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                probeSettings.PingMethod = settings.PingMethod == "proxy_head" ? "proxy_head" : "proxy_get";
+                probeSettings.PingMode = settings.PingMode;
+                probeSettings.PingTimeoutSeconds = timeoutSeconds;
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
                 var elapsed = await ProbeCurrentTunnelHttpAsync(probeSettings, timeout.Token);
                 return (elapsed, uri.Host);
             }
+            catch (OperationCanceledException)
+            {
+                lastError = new TimeoutException($"Тайм-аут HTTPS через VPN: {timeoutSeconds} с.");
+            }
             catch (Exception ex) { lastError = ex; }
         }
+        if (lastError is TimeoutException timeoutError) throw timeoutError;
         throw new InvalidOperationException(lastError?.Message ?? "Нет HTTPS-ответа через VPN.");
     }
 
@@ -4571,8 +5136,13 @@ public sealed partial class MainWindow : Window
 
     private async Task SaveSnapshotAsync()
     {
+        if (!_snapshotLoaded) return;
         try { await _store.SaveAsync(_snapshot); }
-        catch (Exception ex) { _messageLine.Text = "Не удалось сохранить данные: " + ex.Message; }
+        catch (Exception ex)
+        {
+            _messageLine.Text = "Не удалось сохранить данные: " + ex.Message;
+            ShowToast("Не удалось сохранить данные: " + ex.Message, isError: true);
+        }
     }
 
     private void SetBusyMessage(string message)

@@ -134,7 +134,8 @@ public static class SingBoxUdpProbe
         // TUN: local SOCKS/HTTP and imported Xray inbounds could otherwise bind occupied ports.
         // Any route rules targeting an old inbound are redirected to the temporary probe inlet.
         var inboundTags = (config["inbounds"] as JsonArray)?.OfType<JsonObject>()
-            .Select(x => (string?)x["tag"]).Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.Ordinal)
+            .Select(x => (string?)x["tag"]).OfType<string>()
+            .Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.Ordinal)
             ?? new HashSet<string>(StringComparer.Ordinal);
         config["inbounds"] = new JsonArray
         {

@@ -212,6 +212,13 @@ internal static class Nx
             if (shouldClick && (enabled == null || enabled())) onClick();
             if (shouldClick) e.Handled = true;
         };
+        target.PointerCaptureLost += (_, _) =>
+        {
+            // Horizontal chip-rail dragging may take capture from this clickable border.
+            // Disarm it so the next normal click starts from a clean state.
+            armed = false;
+            target.Opacity = 1;
+        };
         target.KeyDown += (_, e) =>
         {
             if ((e.Key == Key.Enter || e.Key == Key.Space) && (enabled == null || enabled()))
@@ -525,34 +532,41 @@ internal static class Nx
 
     public static Control SideNav(IReadOnlyList<NavItem> items, int selected, Action<int> onSelect)
     {
-        var column = new StackPanel { Spacing = 7, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Stretch };
+        // Compact desktop rail inspired by v2rayN: icon-first navigation keeps the
+        // workspace wide even in a small resizable window. Labels remain available as tooltips.
+        var column = new StackPanel
+        {
+            Spacing = 9,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
         for (var i = 0; i < items.Count; i++)
         {
             var index = i;
             var active = i == selected;
             var item = items[i];
-            var content = new StackPanel { Spacing = 3, HorizontalAlignment = HorizontalAlignment.Center };
-            var icon = Icon(item.Icon, active ? Violet : Muted, 22);
+            var icon = Icon(item.Icon, active ? Violet : Muted, 23);
             icon.HorizontalAlignment = HorizontalAlignment.Center;
-            content.Children.Add(icon);
-            var text = Label(item.Label, 9, active ? Text : Muted, active ? FontWeight.SemiBold : FontWeight.Normal);
-            text.HorizontalAlignment = HorizontalAlignment.Center;
-            content.Children.Add(text);
+            icon.VerticalAlignment = VerticalAlignment.Center;
             var cell = new Border
             {
-                CornerRadius = new CornerRadius(18),
-                Background = active ? B(A(Violet, 0.18)) : Brushes.Transparent,
-                Padding = new Thickness(2, 9),
-                Child = content
+                MinWidth = 48,
+                MinHeight = 48,
+                CornerRadius = new CornerRadius(14),
+                Background = active ? B(A(Violet, 0.19)) : Brushes.Transparent,
+                BorderBrush = active ? B(A(Violet, 0.34)) : Brushes.Transparent,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8),
+                Child = icon
             };
-            // Use Button.Click for navigation instead of a hand-wired Border PointerReleased.
+            ToolTip.SetTip(cell, item.Label);
             column.Children.Add(NavButton(cell, () => onSelect(index)));
         }
         return new Border
         {
-            Width = 88,
-            Margin = new Thickness(4, 8, 0, 8),
-            CornerRadius = new CornerRadius(24),
+            Width = 64,
+            Margin = new Thickness(4, 8, 4, 8),
+            CornerRadius = new CornerRadius(18),
             Background = B(NavSurface),
             BorderBrush = B(Line),
             BorderThickness = new Thickness(1),

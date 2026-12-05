@@ -50,7 +50,8 @@ public static class XrayConfigConverter
         if (!tags.Contains("block")) converted.Add(new JsonObject { ["type"] = "block", ["tag"] = "block" });
         var blockTags = converted.OfType<JsonObject>()
             .Where(x => string.Equals((string?)x["type"], "block", StringComparison.Ordinal))
-            .Select(x => (string?)x["tag"]).Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.Ordinal);
+            .Select(x => (string?)x["tag"]).OfType<string>()
+            .Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.Ordinal);
         var orderedOutbounds = new JsonArray();
         var defaultOutbound = converted.OfType<JsonObject>().First(x => string.Equals((string?)x["tag"], proxyTag, StringComparison.Ordinal));
         orderedOutbounds.Add(defaultOutbound.DeepClone());

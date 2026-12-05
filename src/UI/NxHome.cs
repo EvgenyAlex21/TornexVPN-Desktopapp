@@ -61,6 +61,19 @@ internal sealed class NxHome
     private TextBlock? _duration;
     private TextBlock? _memory;
     private TextBlock? _downRate, _downTotal, _upRate, _upTotal;
+    private ScrollViewer? _scrollViewer;
+    public double ScrollOffset => _scrollViewer?.Offset.Y ?? 0;
+
+    public void RestoreScrollOffset(double value)
+    {
+        if (_scrollViewer is null || !double.IsFinite(value)) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_scrollViewer is null) return;
+            var max = Math.Max(0, _scrollViewer.Extent.Height - _scrollViewer.Viewport.Height);
+            _scrollViewer.Offset = new Vector(_scrollViewer.Offset.X, Math.Clamp(value, 0, max));
+        }, DispatcherPriority.Background);
+    }
 
     public NxHome(HomeContext ctx) => _ctx = ctx;
 
@@ -98,7 +111,7 @@ internal sealed class NxHome
         {
             var panel = BuildConnectionPanel(compact, selected != null);
             panel.Margin = new Thickness(20, 0, 20, 2);
-            panel.MaxWidth = 760;
+            panel.MaxWidth = 1040;
             Grid.SetRow(panel, 1);
             root.Children.Add(panel);
         }
@@ -159,7 +172,7 @@ internal sealed class NxHome
         var holder = new Border
         {
             Padding = new Thickness(20, _ctx.PinConnectionButton ? 4 : 8, 20, 28),
-            Child = new Border { MaxWidth = 760, Child = items }
+            Child = new Border { MaxWidth = 1040, HorizontalAlignment = HorizontalAlignment.Center, Child = items }
         };
         var scroll = new ScrollViewer
         {
@@ -167,6 +180,7 @@ internal sealed class NxHome
             VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
         };
+        _scrollViewer = scroll;
         Grid.SetRow(scroll, 2);
         root.Children.Add(scroll);
         return root;
@@ -289,7 +303,7 @@ internal sealed class NxHome
 
         if (_ctx.SelectedPingMs != null || _ctx.SelectedTunnelPingMs != null)
             column.Children.Add(Nx.Label("Узел — TCP/ICMP до адреса сервера; «Через VPN» — полный HTTPS-запрос через активный туннель.", 9, Nx.Muted, wrap: true));
-        if (Connected && _ctx.LatencyMs == null)
+        if (Connected && _ctx.SelectedTunnelPingMs == null)
             column.Children.Add(Nx.Label("Задержка через активный VPN ещё не измерена", 10, Nx.Muted));
 
         return Nx.Card(column, onClick: () => _ctx.OnOpenSelectedServer(selected));

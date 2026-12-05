@@ -17,6 +17,7 @@ public sealed class NodeProfile
     public long? LastLatencyMs { get; set; }
     public string? LastProbeStatus { get; set; }
     public DateTimeOffset? LastProbeAt { get; set; }
+    public long? LastTunnelLatencyMs { get; set; }
 
     [JsonIgnore]
     public string EndpointLabel => string.IsNullOrWhiteSpace(Host) ? "Конфигурация sing-box" : $"{Host}:{Port}";
@@ -99,6 +100,13 @@ public sealed class AppSettings
     public bool StorePaidSection { get; set; }
     public List<string> ExpandedStoreProfiles { get; set; } = [];
     public List<string> CollapsedStoreProfiles { get; set; } = [];
+    // Persistent desktop UI state. These values live in the encrypted vault so page,
+    // filters, subscription expansion and scroll positions survive navigation/restarts.
+    public List<string> CollapsedSubscriptionIds { get; set; } = [];
+    public string WindowsLastVisitedPage { get; set; } = "home";
+    public string WindowsLastSettingsSection { get; set; } = "overview";
+    public string WindowsServerSearchQuery { get; set; } = "";
+    public Dictionary<string, double> WindowsPageScrollOffsets { get; set; } = new(StringComparer.Ordinal);
     public string LatencyTestUrl { get; set; } = "https://www.gstatic.com/generate_204";
     public bool AutoRefreshOnLaunch { get; set; }
     public int SubscriptionRefreshIntervalMinutes { get; set; } = 1440;

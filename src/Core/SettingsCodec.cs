@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 
 namespace TornexVPN.Desktop.Core;
 
@@ -62,6 +62,24 @@ public static class SettingsCodec
         B("windowsStorePaidSection", s => s.StorePaidSection, (s, v) => s.StorePaidSection = v, false),
         L("windowsExpandedStoreProfiles", s => s.ExpandedStoreProfiles, (s, v) => s.ExpandedStoreProfiles = v, 32),
         L("windowsCollapsedStoreProfiles", s => s.CollapsedStoreProfiles, (s, v) => s.CollapsedStoreProfiles = v, 32),
+        L("windowsCollapsedSubscriptionIds", s => s.CollapsedSubscriptionIds, (s, v) => s.CollapsedSubscriptionIds = v, 500),
+        S("windowsLastVisitedPage", s => s.WindowsLastVisitedPage, (s, v) => s.WindowsLastVisitedPage = v, "home", v => OneOf(v, "home", "home", "servers", "store", "routes", "settings")),
+        S("windowsLastSettingsSection", s => s.WindowsLastSettingsSection, (s, v) => s.WindowsLastSettingsSection = v, "overview", v => Trim(v, 64)),
+        new("windowsServerSearchQuery", (s, j) => j["windowsServerSearchQuery"] = s.WindowsServerSearchQuery, (s, j) => s.WindowsServerSearchQuery = Trim(Str(j, "windowsServerSearchQuery", ""), 256)),
+        new("windowsPageScrollOffsets", (s, j) =>
+        {
+            var offsets = new JsonObject();
+            foreach (var pair in s.WindowsPageScrollOffsets.Take(16))
+                if (!string.IsNullOrWhiteSpace(pair.Key)) offsets[pair.Key] = Math.Clamp(pair.Value, 0, 1_000_000);
+            j["windowsPageScrollOffsets"] = offsets;
+        }, (s, j) =>
+        {
+            s.WindowsPageScrollOffsets = new Dictionary<string, double>(StringComparer.Ordinal);
+            if (j["windowsPageScrollOffsets"] is JsonObject offsets)
+                foreach (var pair in offsets.Take(16))
+                    if (pair.Value is JsonValue value && value.TryGetValue<double>(out var number) && double.IsFinite(number))
+                        s.WindowsPageScrollOffsets[pair.Key] = Math.Clamp(number, 0, 1_000_000);
+        }),
         S("serverPingFilter", s => s.ServerPingFilter, (s, v) => s.ServerPingFilter = v, "all", v => OneOf(v.Trim().ToLowerInvariant(), "all", "fast", "medium", "slow", "untested")),
         S("latencyTestUrl", s => s.LatencyTestUrl, (s, v) => s.LatencyTestUrl = v, "https://www.gstatic.com/generate_204"),
         B("autoRefreshOnLaunch", s => s.AutoRefreshOnLaunch, (s, v) => s.AutoRefreshOnLaunch = v, false),
