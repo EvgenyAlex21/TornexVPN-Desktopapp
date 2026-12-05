@@ -1,4 +1,4 @@
-#ifndef MyAppVersion
+﻿#ifndef MyAppVersion
   #define MyAppVersion "1.1.1"
 #endif
 #define MyAppName "Tornex VPN"
@@ -20,8 +20,8 @@ SetupIconFile=src\Assets\tornex.ico
 OutputDir=dist
 OutputBaseFilename=TornexVPN-Setup-{#MyAppVersion}
 PrivilegesRequired=admin
-ArchitecturesInstallIn64BitMode=x64
-ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64compatible
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -44,7 +44,7 @@ Name: "{group}\Tornex VPN"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app
 Name: "{autodesktop}\Tornex VPN"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Запустить Tornex VPN"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Запустить Tornex VPN"; Flags: nowait postinstall skipifsilent runascurrentuser
 
 [Code]
 function InitializeSetup(): Boolean;

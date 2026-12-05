@@ -127,7 +127,7 @@ if ($shouldSign) {
     foreach ($file in @($exe, $setup)) {
         $signature = Get-AuthenticodeSignature -LiteralPath $file
         if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $thumbprint) {
-            throw "Подпись не прошла проверку для $file: $($signature.Status) $($signature.StatusMessage)"
+            throw "Подпись не прошла проверку для ${file}: $($signature.Status) $($signature.StatusMessage)"
         }
         Write-Host "Authenticode OK: $file" -ForegroundColor Green
     }
