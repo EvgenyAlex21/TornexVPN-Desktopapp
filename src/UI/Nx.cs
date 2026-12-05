@@ -320,7 +320,7 @@ internal static class Nx
         timer.Start();
     }
 
-=    public static Control ScreenTitle(string title, string? subtitle = null)
+    public static Control ScreenTitle(string title, string? subtitle = null)
     {
         var col = new StackPanel { Margin = new Thickness(0, 8, 0, 4) };
         col.Children.Add(Label(title, 28, Text, FontWeight.Bold));
