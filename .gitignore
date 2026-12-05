@@ -6,3 +6,5 @@ publish/
 *.suo
 *.tmp
 artifacts/
+dist/
+src/runtime/sing-box.exe

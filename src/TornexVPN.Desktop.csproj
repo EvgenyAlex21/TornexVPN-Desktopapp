@@ -5,6 +5,10 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+    <!-- MainWindow is a root Window created by App with constructor-injected services.
+         It is not created by Avalonia's URI runtime loader; do not add a dummy public ctor.
+         AVLN3001 is therefore a known false positive for this composition pattern. -->
+    <NoWarn>$(NoWarn);AVLN3001</NoWarn>
     <AssemblyName>TornexVPN</AssemblyName>
     <RootNamespace>TornexVPN.Desktop</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>

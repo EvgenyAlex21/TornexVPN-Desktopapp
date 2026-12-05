@@ -1,11 +1,11 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
     [string]$SetupUrl,
 
     [string]$OutputPath = (Join-Path $PSScriptRoot 'dist\update.json'),
-    [string]$Version = '2.0.4',
-    [string]$ReleaseNotes = 'Tornex VPN Windows 2.0.4'
+    [string]$Version,
+    [string]$ReleaseNotes
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,7 +14,20 @@ if (-not [Uri]::TryCreate($SetupUrl, [UriKind]::Absolute, [ref]$parsedSetupUri) 
     throw 'SetupUrl должен быть абсолютным HTTPS URL.'
 }
 
-$setupPath = Join-Path $PSScriptRoot 'dist\TornexVPN-Setup-2.0.4.exe'
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $project = Join-Path $PSScriptRoot 'src\TornexVPN.Desktop.csproj'
+    [xml]$projectXml = Get-Content -LiteralPath $project -Raw
+    $Version = $projectXml.Project.PropertyGroup |
+        ForEach-Object { [string]$_.Version } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        Select-Object -First 1
+}
+if ([string]::IsNullOrWhiteSpace($Version) -or $Version -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$') {
+    throw "Не удалось определить корректную версию проекта: '$Version'."
+}
+if ([string]::IsNullOrWhiteSpace($ReleaseNotes)) { $ReleaseNotes = "Tornex VPN Windows $Version" }
+
+$setupPath = Join-Path $PSScriptRoot "dist\TornexVPN-Setup-$Version.exe"
 if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf)) {
     throw "Не найден установщик: $setupPath. Сначала выполните BUILD_INSTALLER.ps1."
 }
@@ -45,4 +58,4 @@ Write-Host "Update manifest создан: $OutputPath" -ForegroundColor Green
 Write-Host "Version: $Version"
 Write-Host "SHA-256: $sha"
 Write-Host "Publisher thumbprint: $($signature.SignerCertificate.Thumbprint)"
-Write-Host 'Загрузите этот JSON и подписанный Setup на HTTPS-хостинг, затем укажите URL и thumbprint в настройках Tornex.' -ForegroundColor Cyan
+Write-Host 'Загрузите подписанный Setup и этот JSON на HTTPS-хостинг.' -ForegroundColor Cyan
