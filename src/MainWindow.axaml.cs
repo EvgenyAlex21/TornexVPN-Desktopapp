@@ -4837,7 +4837,6 @@ public sealed partial class MainWindow : Window
 
     private const int AutoSelectProbeParallelism = 8;
     private const int AutoSelectTcpTimeoutMilliseconds = 1_200;
-    private const int AutoSelectHttpsCandidateLimit = 8;
 
     private async Task AutoSelectServerAsync()
     {
@@ -4968,56 +4967,46 @@ public sealed partial class MainWindow : Window
                 .DistinctBy(node => node.Id)
                 .ToList();
 
-            var finalists = prioritized.Take(AutoSelectHttpsCandidateLimit).ToList();
-            _autoSelectTotal = compatible.Count + finalists.Count;
+            // Keep the full ranked list: eight is the batch size, not a search limit.
+            _autoSelectTotal = compatible.Count + prioritized.Count;
             _autoSelectProgress = compatible.Count;
             RenderCurrentPage();
 
-            // Stage 2: validate up to eight best candidates one at a time with a real
-            // HTTPS GET through the candidate's own VPN tunnel. The first valid candidate
-            // in the TCP-ranked order wins; there is no need to start every remaining tunnel.
+            // Stage 2: validate every ranked candidate in groups of eight. If a group
+            // has no working VPN + HTTPS candidate, continue with the next group.
+            // When a group has several working candidates, keep the fastest HTTPS result.
             var tested = 0;
-            foreach (var node in finalists)
+            foreach (var batch in prioritized.Chunk(AutoSelectProbeParallelism))
             {
-                try
+                var batchSuccesses = new List<(NodeProfile Node, long Milliseconds, string Host)>();
+
+                foreach (var node in batch)
                 {
-                    await _engine.ConnectAsync(node, probeSettings);
-                    if (_engine.Status.State != TunnelState.Running)
-                        throw new InvalidOperationException(_engine.Status.Message);
+                    try
+                    {
+                        await _engine.ConnectAsync(node, probeSettings);
+                        if (_engine.Status.State != TunnelState.Running)
+                            throw new InvalidOperationException(_engine.Status.Message);
 
-                    var probe = await ProbeCurrentTunnelHttpWithFallbackAsync(
-                        probeSettings,
-                        maximumUrls: 2,
-                        timeoutSecondsOverride: 2,
-                        forceGet: true);
+                        var probe = await ProbeCurrentTunnelHttpWithFallbackAsync(
+                            probeSettings,
+                            maximumUrls: 2,
+                            timeoutSecondsOverride: 2,
+                            forceGet: true);
 
-                    node.LastTunnelLatencyMs = probe.Milliseconds;
-                    node.LastProbeStatus = $"Через VPN: HTTPS GET {probe.Milliseconds} мс · ответ от {probe.Host}";
-                    node.LastProbeAt = DateTimeOffset.UtcNow;
-                    _probeSummaries[node.Id] = node.LastProbeStatus;
-
-                    // Tear down the probe settings (which may temporarily include TornexVPN.exe
-                    // in split-tunnel allow rules), then reconnect with the user's exact settings.
-                    await _engine.DisconnectAsync();
-                    await Task.Delay(150);
-                    await _engine.ConnectAsync(node, originalSettings);
-                    if (_engine.Status.State != TunnelState.Running)
-                        throw new InvalidOperationException("HTTPS-проверка прошла, но повторное подключение с исходными настройками не удалось: " + _engine.Status.Message);
-
-                    selected = node;
-                    selectedTunnelLatency = probe.Milliseconds;
-                    selectedProbeHost = probe.Host;
-                    _snapshot.SelectedNodeId = node.Id;
-                }
-                catch (Exception ex)
-                {
-                    node.LastProbeStatus = "Ошибка проверки через VPN: " + ex.Message;
-                    node.LastProbeAt = DateTimeOffset.UtcNow;
-                    _probeSummaries[node.Id] = node.LastProbeStatus;
-                }
-                finally
-                {
-                    if (selected is null || selected.Id != node.Id)
+                        node.LastTunnelLatencyMs = probe.Milliseconds;
+                        node.LastProbeStatus = $"Через VPN: HTTPS GET {probe.Milliseconds} мс · ответ от {probe.Host}";
+                        node.LastProbeAt = DateTimeOffset.UtcNow;
+                        _probeSummaries[node.Id] = node.LastProbeStatus;
+                        batchSuccesses.Add((node, probe.Milliseconds, probe.Host));
+                    }
+                    catch (Exception ex)
+                    {
+                        node.LastProbeStatus = "Ошибка проверки через VPN: " + ex.Message;
+                        node.LastProbeAt = DateTimeOffset.UtcNow;
+                        _probeSummaries[node.Id] = node.LastProbeStatus;
+                    }
+                    finally
                     {
                         try
                         {
@@ -5028,18 +5017,57 @@ public sealed partial class MainWindow : Window
                         {
                             StartupLog.Write("Не удалось остановить пробное VPN-подключение", ex);
                         }
-                    }
 
-                    tested++;
-                    _autoSelectProgress = compatible.Count + tested;
-                    RenderCurrentPage();
+                        tested++;
+                        _autoSelectProgress = compatible.Count + tested;
+                        RenderCurrentPage();
+                    }
+                }
+
+                // Reconnect only candidates that passed HTTPS, fastest first.
+                // If restoring the user's settings fails for one candidate, try the next
+                // successful candidate from this group before moving to the next group.
+                foreach (var candidate in batchSuccesses.OrderBy(item => item.Milliseconds))
+                {
+                    try
+                    {
+                        await _engine.ConnectAsync(candidate.Node, originalSettings);
+                        if (_engine.Status.State != TunnelState.Running)
+                            throw new InvalidOperationException(
+                                "HTTPS-проверка прошла, но повторное подключение с исходными настройками не удалось: " +
+                                _engine.Status.Message);
+
+                        selected = candidate.Node;
+                        selectedTunnelLatency = candidate.Milliseconds;
+                        selectedProbeHost = candidate.Host;
+                        _snapshot.SelectedNodeId = candidate.Node.Id;
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        candidate.Node.LastProbeStatus =
+                            "HTTPS через VPN прошёл, но повторное подключение не удалось: " + ex.Message;
+                        candidate.Node.LastProbeAt = DateTimeOffset.UtcNow;
+                        _probeSummaries[candidate.Node.Id] = candidate.Node.LastProbeStatus;
+
+                        try
+                        {
+                            if (_engine.Status.State != TunnelState.Disconnected)
+                                await _engine.DisconnectAsync();
+                        }
+                        catch (Exception disconnectError)
+                        {
+                            StartupLog.Write("Не удалось остановить VPN после неудачного повторного подключения", disconnectError);
+                        }
+                    }
                 }
 
                 if (selected is not null) break;
             }
 
             if (selected is null)
-                throw new InvalidOperationException("Не найден рабочий сервер: ни один из восьми приоритетных кандидатов не прошёл HTTPS-проверку через собственный VPN-туннель.");
+                throw new InvalidOperationException(
+                    $"Не найден рабочий сервер: ни один из {prioritized.Count} приоритетных кандидатов не прошёл HTTPS-проверку и повторное подключение через собственный VPN-туннель.");
 
             await SaveSnapshotAsync();
         }
