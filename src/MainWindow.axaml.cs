@@ -1,13 +1,16 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
+using System.ComponentModel;
 using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Input.Platform;
 using Avalonia.Media;
@@ -92,9 +95,19 @@ public sealed partial class MainWindow : Window
     private bool _windowActive = true;
     private bool _pingOnLaunchTriggered;
     private string? _startupError;
+    private string? _killSwitchError;
+    private TrayIcon? _trayIcon;
+    private NativeMenuItem? _trayPauseItem;
+    private NativeMenuItem? _trayDisconnectItem;
+    private NativeMenuItem? _trayStatusItem;
+    private TrafficSample? _lastTrafficSample;
+    private bool _allowWindowClose;
 
     private const uint EsContinuous = 0x80000000;
     private const uint EsDisplayRequired = 0x00000002;
+
+    [DllImport("user32.dll")]
+    private static extern uint GetSysColor(int nIndex);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint SetThreadExecutionState(uint executionState);
@@ -103,7 +116,10 @@ public sealed partial class MainWindow : Window
     {
         StartupLog.Write("MainWindow: вход в конструктор.");
         InitializeComponent();
-        StartupLog.Write("MainWindow: InitializeComponent завершён.");
+        DragDrop.SetAllowDrop(this, true);
+        DragDrop.AddDragOverHandler(this, OnDragOver);
+        DragDrop.AddDropHandler(this, OnDrop);
+        StartupLog.Write("MainWindow: InitializeComponent завершён; drag-and-drop импорта включён.");
 
         _store = store;
         _history = new TrafficHistoryStore(store.DataDirectory);
@@ -130,6 +146,8 @@ public sealed partial class MainWindow : Window
         Content = CreateStartupPlaceholder();
         _engine.StatusChanged += OnEngineStatusChanged;
         _engine.LogLine += OnEngineLogLine;
+        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
         if (_startupError is not null)
             _messageLine.Text = "Хранилище не открыто: " + _startupError;
         StartupLog.Write("MainWindow: конструктор завершён; показано стартовое содержимое.");
@@ -172,7 +190,8 @@ public sealed partial class MainWindow : Window
         try
         {
             BuildShell();
-            StartupLog.Write("MainWindow.InitializeShell: интерфейс построен.");
+            InitializeSystemTray();
+            StartupLog.Write("MainWindow.InitializeShell: интерфейс и системный трей построены.");
             if (_startupError is not null)
                 _messageLine.Text = "Хранилище не открыто: " + _startupError;
             return true;
@@ -229,6 +248,7 @@ public sealed partial class MainWindow : Window
     {
         _startupError = null;
         _messageLine.Text = "Локальное хранилище загружено.";
+        UpdateTrayMenu();
         RenderCurrentPage();
     }
 
@@ -240,12 +260,41 @@ public sealed partial class MainWindow : Window
         RenderCurrentPage();
     }
 
+    public void SetKillSwitchStartupError(string error)
+    {
+        _killSwitchError = error;
+        _messageLine.Text = "ВНИМАНИЕ: WFP Kill Switch не активирован: " + error;
+        RenderCurrentPage();
+    }
+
     public async Task RefreshSubscriptionsAfterStartupAsync()
     {
+        var settings = _snapshot.Settings;
+        if (settings.KillSwitchEnabled)
+        {
+            // With WFP active, never perform subscription/latency network requests outside the tunnel.
+            if (!_engine.KillSwitchIsActive)
+            {
+                _messageLine.Text = "Сетевые действия приостановлены: WFP Kill Switch запрошен, но фильтры не активны. Проверьте права администратора и состояние WFP.";
+                RenderCurrentPage();
+                return;
+            }
+
+            if (settings.AutoConnectOnLaunch && GetConnectionTarget() is not null)
+                await ToggleConnectionAsync();
+
+            if (_engine.Status.State != TunnelState.Running)
+            {
+                _messageLine.Text = "WFP Kill Switch активен. Подключитесь к VPN, чтобы разрешить обновление подписок и проверку серверов.";
+                RenderCurrentPage();
+                return;
+            }
+        }
+
         await RefreshSubscriptionsOnLaunchAsync();
 
         // Android-аналог pingOnLaunch: обновляем задержку активных профилей один раз после загрузки.
-        if (!_pingOnLaunchTriggered && _snapshot.Settings.PingOnLaunch)
+        if (!_pingOnLaunchTriggered && settings.PingOnLaunch)
         {
             _pingOnLaunchTriggered = true;
             var hasActiveNodes = GetActiveNodes().Count > 0;
@@ -253,8 +302,283 @@ public sealed partial class MainWindow : Window
                 await ProbeAllServersAsync(showCompletion: false);
         }
 
-        if (_snapshot.Settings.AutoConnectOnLaunch && GetConnectionTarget() is not null)
+        if (!settings.KillSwitchEnabled && settings.AutoConnectOnLaunch && GetConnectionTarget() is not null)
             await ToggleConnectionAsync();
+    }
+
+    private void OnDragOver(object? sender, DragEventArgs e)
+    {
+        var acceptsFiles = e.DataTransfer.Formats.Contains(DataFormat.File);
+        var acceptsText = e.DataTransfer.Formats.Contains(DataFormat.Text);
+        e.DragEffects = acceptsFiles || acceptsText ? DragDropEffects.Copy : DragDropEffects.None;
+    }
+
+    private async void OnDrop(object? sender, DragEventArgs e)
+    {
+        e.DragEffects = DragDropEffects.Copy;
+        try
+        {
+            if (e.DataTransfer.Formats.Contains(DataFormat.File))
+            {
+                var files = e.DataTransfer.TryGetFiles()?.OfType<IStorageFile>().Take(10).ToArray() ?? [];
+                if (files.Length == 0)
+                {
+                    await ShowMessageAsync("Импорт перетаскиванием", "Не удалось получить локальные файлы.");
+                    return;
+                }
+
+                var imported = 0;
+                var failures = new List<string>();
+                foreach (var file in files)
+                {
+                    try
+                    {
+                        await ImportFromPathAsync(file.Path.LocalPath);
+                        imported++;
+                    }
+                    catch (Exception ex)
+                    {
+                        failures.Add(file.Name + ": " + ex.Message);
+                    }
+                }
+
+                if (files.Length > 1 || failures.Count > 0)
+                {
+                    var details = failures.Count == 0 ? "Все файлы обработаны." : string.Join(Environment.NewLine, failures.Take(5));
+                    await ShowMessageAsync("Импорт перетаскиванием", $"Обработано файлов: {imported}/{files.Length}.{Environment.NewLine}{details}");
+                }
+                return;
+            }
+
+            if (e.DataTransfer.Formats.Contains(DataFormat.Text))
+            {
+                var text = e.DataTransfer.TryGetText()?.Trim();
+                if (!string.IsNullOrWhiteSpace(text)) await ImportTextAsync(text, "перетаскивания текста");
+            }
+        }
+        catch (Exception ex)
+        {
+            StartupLog.Write("Ошибка импорта перетаскиваемого содержимого", ex);
+            await ShowMessageAsync("Импорт перетаскиванием", ex.Message);
+        }
+    }
+
+    private async Task ImportFromPathAsync(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            throw new FileNotFoundException("Файл импорта не найден.", path);
+
+        var extension = Path.GetExtension(path).ToLowerInvariant();
+        if (extension == ".nxb")
+        {
+            await ImportBackupFromPathAsync(path);
+            return;
+        }
+        if (extension is ".png" or ".jpg" or ".jpeg" or ".bmp")
+        {
+            var payload = await Task.Run(() => QrImageDecoder.DecodeFile(path));
+            await ImportTextAsync(payload, "QR · " + Path.GetFileName(path));
+            return;
+        }
+        var info = new FileInfo(path);
+        if (info.Length is < 1 or > 1_500_000)
+            throw new InvalidDataException("Размер файла профиля должен быть от 1 байта до 1,5 МБ.");
+        var text = await File.ReadAllTextAsync(path, new UTF8Encoding(false, true));
+        await ImportTextAsync(text, Path.GetFileName(path));
+    }
+
+    private void InitializeSystemTray()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "tornex.ico");
+            if (!File.Exists(iconPath))
+            {
+                StartupLog.Write("Системный трей не создан: Assets/tornex.ico не найден.");
+                return;
+            }
+
+            var menu = new NativeMenu();
+            var open = new NativeMenuItem("Открыть Tornex");
+            open.Click += (_, _) => ShowMainWindow();
+            _trayPauseItem = new NativeMenuItem("Пауза VPN");
+            _trayPauseItem.Click += async (_, _) => await TogglePauseResumeFromTrayAsync();
+            _trayDisconnectItem = new NativeMenuItem("Отключить VPN");
+            _trayDisconnectItem.Click += async (_, _) => await DisconnectFromTrayAsync();
+            var exit = new NativeMenuItem("Выход из Tornex");
+            exit.Click += async (_, _) => await ExitFromTrayAsync();
+            _trayStatusItem = new NativeMenuItem("VPN отключён") { IsEnabled = false };
+            menu.Items.Add(_trayStatusItem);
+            menu.Items.Add(new NativeMenuItemSeparator());
+            menu.Items.Add(open);
+            menu.Items.Add(new NativeMenuItemSeparator());
+            menu.Items.Add(_trayPauseItem);
+            menu.Items.Add(_trayDisconnectItem);
+            menu.Items.Add(new NativeMenuItemSeparator());
+            menu.Items.Add(exit);
+
+            _trayIcon = new TrayIcon
+            {
+                Icon = new WindowIcon(iconPath),
+                ToolTipText = "Tornex VPN — отключено",
+                Menu = menu,
+                IsVisible = true
+            };
+            _trayIcon.Clicked += (_, _) => ShowMainWindow();
+            var icons = new TrayIcons();
+            icons.Add(_trayIcon);
+            TrayIcon.SetIcons(Application.Current!, icons);
+            UpdateTrayMenu();
+            StartupLog.Write("Системный трей Tornex активирован.");
+        }
+        catch (Exception ex)
+        {
+            StartupLog.Write("Не удалось создать системный трей", ex);
+        }
+    }
+
+    private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
+    {
+        if (_allowWindowClose || !_snapshot.Settings.MinimizeToTray) return;
+        var vpnNeedsBackground = _engineStatus.State is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting;
+        var protectionNeedsBackground = _engine.KillSwitchIsActive;
+        if (!vpnNeedsBackground && !protectionNeedsBackground) return;
+        if (_trayIcon is null) return;
+        e.Cancel = true;
+        ShowInTaskbar = false;
+        Hide();
+        _messageLine.Text = "Tornex продолжает работать в системном трее. Используйте меню значка для управления VPN.";
+        StartupLog.Write("Окно скрыто в системный трей; VPN/WFP lifecycle остаётся активным.");
+    }
+
+    private void ShowMainWindow()
+    {
+        if (!IsVisible) Show();
+        WindowState = WindowState.Normal;
+        ShowInTaskbar = true;
+        Activate();
+    }
+
+    private async Task TogglePauseResumeFromTrayAsync()
+    {
+        try
+        {
+            if (_engineStatus.State == TunnelState.Running)
+                await _engine.PauseAsync();
+            else if (_engineStatus.State == TunnelState.Paused)
+                await _engine.ResumeAsync();
+            else
+                await ShowMessageAsync("Управление VPN", "Пауза доступна только для активного или приостановленного подключения.");
+        }
+        catch (Exception ex) { StartupLog.Write("Команда паузы/возобновления из системного трея завершилась ошибкой", ex); }
+        UpdateTrayMenu();
+    }
+
+    private async Task DisconnectFromTrayAsync()
+    {
+        try
+        {
+            if (_engineStatus.State != TunnelState.Disconnected)
+                await _engine.DisconnectAsync();
+        }
+        catch (Exception ex) { StartupLog.Write("Отключение из системного трея завершилось ошибкой", ex); }
+        UpdateTrayMenu();
+    }
+
+    private async Task ExitFromTrayAsync()
+    {
+        if (_engine.KillSwitchIsActive)
+        {
+            var confirmed = await ConfirmAsync("Отключить защиту и выйти?",
+                "При выходе WFP Kill Switch будет снят вместе с процессом Tornex. VPN-туннель также будет закрыт. Продолжить?");
+            if (!confirmed) return;
+        }
+        _allowWindowClose = true;
+        _trayIcon?.Dispose();
+        Close();
+    }
+
+    private static string FormatRate(long bytesPerSecond)
+    {
+        var value = Math.Max(0, bytesPerSecond);
+        return value >= 1_048_576 ? $"{value / 1_048_576d:0.0} MB/s" : value >= 1024 ? $"{value / 1024d:0.0} KB/s" : $"{value} B/s";
+    }
+
+    private void UpdateTrayMenu()
+    {
+        if (_trayIcon is null) return;
+        var state = _engineStatus.State;
+        var active = state is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting;
+        if (_trayPauseItem is not null)
+        {
+            _trayPauseItem.Header = state == TunnelState.Paused ? "Возобновить VPN" : "Пауза VPN";
+            _trayPauseItem.IsEnabled = state is TunnelState.Running or TunnelState.Paused;
+        }
+        if (_trayDisconnectItem is not null) _trayDisconnectItem.IsEnabled = active;
+        var label = state switch
+        {
+            TunnelState.Running => "подключено",
+            TunnelState.Paused => "приостановлено",
+            TunnelState.Starting => "подключение",
+            TunnelState.Reconnecting => "восстановление",
+            TunnelState.Failed => "ошибка",
+            _ => "отключено"
+        };
+        var speed = _snapshot.Settings.ShowSpeedInNotification && state == TunnelState.Running && _lastTrafficSample is { } sample
+            ? $" · ↓ {FormatRate(sample.ReceiveBytesPerSecond)} ↑ {FormatRate(sample.SendBytesPerSecond)}"
+            : string.Empty;
+        _trayIcon.ToolTipText = "Tornex VPN — " + label + speed;
+        if (_trayStatusItem is not null) _trayStatusItem.Header = "VPN: " + label + speed;
+    }
+
+    /// <summary>Handles the exact Android-compatible URI actions after the vault has loaded.</summary>
+    public async Task ProcessActivationArgumentsAsync(IReadOnlyList<string> arguments)
+    {
+        foreach (var argument in arguments.Where(x => !string.IsNullOrWhiteSpace(x)))
+        {
+            try
+            {
+                if (argument.Equals("--show", StringComparison.OrdinalIgnoreCase))
+                {
+                    ShowMainWindow();
+                    continue;
+                }
+                if (File.Exists(argument))
+                {
+                    // Android opens MainActivity when a file is shared with the app.
+                    ShowMainWindow();
+                    await ImportFromPathAsync(argument);
+                    continue;
+                }
+
+                var activation = ProtocolActivation.Parse(argument);
+                if (activation.ImportText is not null || activation.ControlAction is not null)
+                    ShowMainWindow();
+                if (!string.IsNullOrWhiteSpace(activation.ImportText))
+                    await ImportTextAsync(activation.ImportText, "внешней ссылки");
+                if (activation.ControlAction is { } action)
+                {
+                    switch (action)
+                    {
+                        case "start":
+                            if (_engineStatus.State == TunnelState.Paused) await _engine.ResumeAsync();
+                            else if (_engineStatus.State is TunnelState.Disconnected or TunnelState.Failed) await ToggleConnectionAsync();
+                            // Running/Starting/Reconnecting already satisfy the Android START intent; never toggle them off.
+                            break;
+                        case "stop": await _engine.DisconnectAsync(); break;
+                        case "restart": await RestartVpnAsync(); break;
+                        case "update": await RefreshAllSubscriptionsAsync(); break;
+                        case "toggle": await ToggleConnectionAsync(); break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                StartupLog.Write("Не удалось обработать URI/файл активации: " + argument, ex);
+                await ShowMessageAsync("Внешняя команда Tornex", ex.Message);
+            }
+        }
     }
 
     private void BuildShell()
@@ -266,12 +590,17 @@ public sealed partial class MainWindow : Window
         _windowActive = true;
         Activated += (_, _) => { _windowActive = true; UpdateDisplayAwakeRequest(); };
         Deactivated += (_, _) => { _windowActive = false; UpdateDisplayAwakeRequest(); };
+        Closing += OnWindowClosing;
         Closed += (_, _) =>
         {
             _windowActive = false;
             UpdateDisplayAwakeRequest(forceRelease: true);
             _engine.StatusChanged -= OnEngineStatusChanged;
             _engine.LogLine -= OnEngineLogLine;
+            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+            _trayIcon?.Dispose();
+            _trayIcon = null;
         };
 
         _shellRoot = new Grid { Background = Nx.B(Nx.Bg) };
@@ -329,6 +658,8 @@ public sealed partial class MainWindow : Window
                             ? sample.SentBytes - _lastTrafficSentBytes : sample.SentBytes);
                         _lastTrafficReceivedBytes = sample.ReceivedBytes;
                         _lastTrafficSentBytes = sample.SentBytes;
+                        _lastTrafficSample = sample;
+                        UpdateTrayMenu();
                         _pendingHistoryReceiveBytes += deltaDown;
                         _pendingHistorySendBytes += deltaUp;
                         _sessionReceivedBytes += deltaDown;
@@ -414,6 +745,15 @@ public sealed partial class MainWindow : Window
         var mode = _snapshot.Settings.ThemeMode ?? "dark";
         var systemDark = ActualThemeVariant != Avalonia.Styling.ThemeVariant.Light;
         Nx.ApplyPalette(mode switch { "light" => false, "system" => systemDark, _ => true }, mode);
+        if (OperatingSystem.IsWindows() && _snapshot.Settings.MaterialYouEnabled && (mode is "system" or "dark" or "light"))
+        {
+            try
+            {
+                var value = GetSysColor(13); // COLOR_HIGHLIGHT / Windows user accent.
+                Nx.ApplySystemAccent(Color.FromRgb((byte)(value & 0xFF), (byte)((value >> 8) & 0xFF), (byte)((value >> 16) & 0xFF)));
+            }
+            catch (Exception ex) { StartupLog.Write("Не удалось применить системный цвет Windows", ex); }
+        }
         Background = Nx.B(Nx.Bg);
         if (_shellRoot is not null) _shellRoot.Background = Nx.B(Nx.Bg);
     }
@@ -658,6 +998,8 @@ public sealed partial class MainWindow : Window
         summary.Contains("таймаут", StringComparison.OrdinalIgnoreCase) ||
         summary.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
         summary.Contains("не ответил", StringComparison.OrdinalIgnoreCase) ||
+        summary.Contains("не прошла", StringComparison.OrdinalIgnoreCase) ||
+        summary.Contains("не удалось", StringComparison.OrdinalIgnoreCase) ||
         summary.Contains("некорректный порт", StringComparison.OrdinalIgnoreCase) ||
         summary.Contains("нет адреса", StringComparison.OrdinalIgnoreCase);
 
@@ -666,14 +1008,32 @@ public sealed partial class MainWindow : Window
         "HYSTERIA2", "HY2", "TUIC", "WIREGUARD"
     };
 
-    private static async Task<(long? Milliseconds, string Summary)> ProbeNodeAsync(NodeProfile node, AppSettings settings)
+    private async Task<(long? Milliseconds, string Summary)> ProbeNodeAsync(NodeProfile node, AppSettings settings)
     {
+        var timeoutMs = Math.Clamp(settings.PingTimeoutSeconds, 3, 30) * 1000;
+
+        // UDP transports must be tested through their own sing-box outbound, even if the
+        // user's generic latency method is set to ICMP. In particular, WireGuard .conf
+        // profiles obtain the peer address/port from their embedded config, not Host/Port.
+        if (UdpOnlyProbeProtocols.Contains(node.Protocol))
+        {
+            try
+            {
+                await using var temporaryWfpPermit = _engine.KillSwitchIsActive
+                    ? await _engine.AllowTemporaryProbeEndpointsAsync(node, settings)
+                    : null;
+                return await SingBoxUdpProbe.ProbeAsync(node, settings, TimeSpan.FromMilliseconds(timeoutMs));
+            }
+            catch (Exception ex) { return (null, "UDP-проверка не прошла: " + ex.Message); }
+        }
+
         if (string.IsNullOrWhiteSpace(node.Host)) return (null, "У профиля нет адреса сервера");
         if (node.Port is < 1 or > 65535) return (null, "Некорректный порт сервера");
-        var timeoutMs = Math.Clamp(settings.PingTimeoutSeconds, 3, 30) * 1000;
 
         if (settings.PingMethod == "icmp")
         {
+            if (_engine.KillSwitchIsActive)
+                return (null, "ICMP-проверка заблокирована активным Kill Switch; выберите TCP для временной проверки узла.");
             try
             {
                 using var ping = new Ping();
@@ -689,20 +1049,9 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        if (UdpOnlyProbeProtocols.Contains(node.Protocol))
-        {
-            try
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs));
-                var started = Stopwatch.GetTimestamp();
-                var addresses = await Dns.GetHostAddressesAsync(node.Host, cts.Token);
-                var ms = Math.Max(1, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-                var address = addresses.FirstOrDefault()?.ToString() ?? "IP не найден";
-                return (null, $"DNS {ms} мс · {address}; UDP-порт TCP-тестом не проверяется");
-            }
-            catch (Exception ex) { return (null, "Ошибка DNS: " + ex.Message); }
-        }
-
+        await using var tcpProbeWfpPermit = _engine.KillSwitchIsActive
+            ? await _engine.AllowTemporaryProbeEndpointsAsync(node, settings)
+            : null;
         try
         {
             using var client = new TcpClient();
@@ -812,6 +1161,9 @@ public sealed partial class MainWindow : Window
         AddImportAction(importGrid, "Буфер", ImportFromClipboardAsync, false, 1, 0);
         AddImportAction(importGrid, "QR", ImportQrImageAsync, false, 1, 1);
         _pageHost.Children.Add(importGrid);
+        _pageHost.Children.Add(Nx.Label(
+            "Также можно перетащить сюда ссылку, TXT/JSON, WireGuard .conf, изображение QR (PNG/JPG/BMP) или зашифрованную резервную копию .nxb.",
+            10, Nx.Muted, wrap: true));
 
         var probeText = _bulkProbeRunning
             ? $"Проверяем серверы: {_bulkProbeComplete}/{_bulkProbeTotal}"
@@ -1192,7 +1544,7 @@ public sealed partial class MainWindow : Window
         host.Children.Add(ChipRail(sortHost));
         host.Children.Add(Nx.Label("Задержка", 13, Nx.Text, FontWeight.SemiBold));
         host.Children.Add(ChipRail(pingHost));
-        host.Children.Add(Nx.Label("Для TCP показывается время установки соединения. Для UDP проверяется DNS; этот результат не является ping.", 11, Nx.Muted, wrap: true));
+        host.Children.Add(Nx.Label("Для TCP измеряется установка соединения. Hysteria2, TUIC и WireGuard запускаются во временном sing-box-процессе и проверяются реальным HTTP(S)-запросом через выбранный UDP-туннель.", 11, Nx.Muted, wrap: true));
         var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8 };
         actions.Children.Add(ActionButton("Сбросить", () =>
         {
@@ -1248,7 +1600,7 @@ public sealed partial class MainWindow : Window
         if (subscription.Enabled == enabled) return;
         var selectedBelongs = _snapshot.Nodes.Any(node => node.Id == _snapshot.SelectedNodeId &&
             (node.SubscriptionId == subscription.Id || subscription.NodeIds.Contains(node.Id, StringComparer.Ordinal)));
-        if (!enabled && selectedBelongs && (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting))
+        if (!enabled && selectedBelongs && (_engineStatus.State is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting))
         {
             try { await _engine.DisconnectAsync(); }
             catch (Exception ex) { await ShowMessageAsync("Отключение подписки", ex.Message); }
@@ -1265,7 +1617,7 @@ public sealed partial class MainWindow : Window
         var nodeIds = _snapshot.Nodes.Where(node => node.SubscriptionId == subscription.Id || subscription.NodeIds.Contains(node.Id, StringComparer.Ordinal))
             .Select(node => node.Id).ToHashSet(StringComparer.Ordinal);
         if (_snapshot.SelectedNodeId is { } selectedId && nodeIds.Contains(selectedId) &&
-            (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting))
+            (_engineStatus.State is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting))
             await _engine.DisconnectAsync();
         _snapshot.Nodes.RemoveAll(node => nodeIds.Contains(node.Id));
         foreach (var other in _snapshot.Subscriptions) other.NodeIds.RemoveAll(nodeIds.Contains);
@@ -1574,14 +1926,68 @@ public sealed partial class MainWindow : Window
         }
         _pageHost.Children.Add(Nx.Card(domains, padding: 16));
 
-        // Windows does not have Android's system VPN settings page. Keep the matching
-        // warning card, but do not claim that Windows Kill Switch is implemented.
         var killSwitch = new StackPanel { Spacing = 8 };
         killSwitch.Children.Add(Nx.Label("Kill Switch — системная защита Windows", 16, Nx.Text, FontWeight.SemiBold));
+        killSwitch.Children.Add(SettingToggle(
+            "Блокировать трафик вне VPN (WFP)",
+            "Включает фильтры WFP на исходящих IP-пакетном и транспортном слоях IPv4/IPv6. Разрешаются loopback, IP-адреса серверных endpoint-ов активной конфигурации (с ограничением порта/протокола на транспортном уровне), DNS bootstrap через настроенный адрес и порт 853/TCP, адаптер TornexVPN, IPv6 Neighbor Discovery на IP-пакетном слое, DHCPv6 UDP/547 и узкий DHCPv4 UDP/67 к известным DHCP-серверам; локальная сеть — при включённом обходе LAN. Системные DNS Windows временно разрешаются только на время определения IP VPN-сервера и затем снова блокируются. При отключении VPN прямой интернет останется заблокированным, пока выключатель не будет отключён.",
+            settings.KillSwitchEnabled, SetKillSwitchEnabledAsync));
+        var wfpActive = _engine.KillSwitchIsActive;
+        var statusText = _killSwitchError is not null
+            ? "ОШИБКА: защита не активна. " + _killSwitchError
+            : settings.KillSwitchEnabled && wfpActive
+                ? "WFP-фильтры активны. Прямой исходящий трафик блокируется; разрешены только endpoint-ы текущего VPN-профиля и перечисленные исключения."
+                : settings.KillSwitchEnabled
+                    ? "Защита включена в настройках, но WFP-фильтры ещё не активны. Повторите включение или перезапустите приложение от администратора."
+                    : "Защита выключена. При остановке VPN интернет продолжит работать напрямую.";
+        killSwitch.Children.Add(Nx.Label(statusText, 11, _killSwitchError is not null ? Nx.Red : settings.KillSwitchEnabled && wfpActive ? Nx.Green : Nx.Muted, wrap: true));
         killSwitch.Children.Add(Nx.Label(
-            "Полноценная блокировка всего трафика через Windows Filtering Platform (WFP) пока не реализована в этой сборке. Не полагайтесь на Kill Switch: при остановке туннеля Windows может использовать обычное подключение.",
-            12, Nx.Muted, wrap: true));
-        _pageHost.Children.Add(Nx.Card(killSwitch, padding: 16, borderColor: Nx.A(Nx.Amber, 0.55)));
+            "Системные DNS-резолверы Windows не находятся в постоянном allow-list: IP/порт 53 UDP и TCP временно открываются только на время определения адреса VPN endpoint, затем правила удаляются. На IP-пакетном слое разрешается адрес серверного endpoint, а транспортные фильтры дополнительно ограничивают порт и TCP/UDP. DHCP и IPv6 link-local multicast разрешены только для обслуживания сети. Динамические WFP-фильтры автоматически снимаются Windows при завершении процесса Tornex; после полного выхода из клиента защита не сохраняется.",
+            10, Nx.Muted, wrap: true));
+        _pageHost.Children.Add(Nx.Card(killSwitch, padding: 16, borderColor: Nx.A(settings.KillSwitchEnabled && wfpActive ? Nx.Green : Nx.Amber, 0.55)));
+    }
+
+    private async Task SetKillSwitchEnabledAsync(bool enabled)
+    {
+        var settings = _snapshot.Settings;
+        var previous = settings.KillSwitchEnabled;
+        _killSwitchError = null;
+        _busy = true;
+        _messageLine.Text = enabled ? "Устанавливаю фильтры Windows Filtering Platform…" : "Отключаю фильтры Windows Filtering Platform…";
+        RenderCurrentPage();
+        try
+        {
+            await _engine.SetKillSwitchEnabledAsync(enabled, GetConnectionTarget(), settings);
+            settings.KillSwitchEnabled = enabled;
+            await SaveSnapshotAsync();
+            _messageLine.Text = enabled
+                ? "WFP Kill Switch активирован. Трафик вне VPN заблокирован."
+                : "WFP Kill Switch отключён. Обычный сетевой доступ восстановлен.";
+        }
+        catch (Exception ex)
+        {
+            settings.KillSwitchEnabled = previous;
+            var rollbackMessage = "";
+            if (_engine.KillSwitchIsActive != previous)
+            {
+                try
+                {
+                    await _engine.SetKillSwitchEnabledAsync(previous, GetConnectionTarget(), settings);
+                }
+                catch (Exception rollbackException)
+                {
+                    rollbackMessage = " Не удалось вернуть предыдущее состояние WFP: " + rollbackException.Message;
+                }
+            }
+            _killSwitchError = ex.Message + rollbackMessage;
+            _messageLine.Text = "Не удалось изменить WFP Kill Switch: " + _killSwitchError;
+            await ShowMessageAsync("WFP Kill Switch", _killSwitchError);
+        }
+        finally
+        {
+            _busy = false;
+            RenderCurrentPage();
+        }
     }
 
     private void BuildSettingsPage()
@@ -1598,7 +2004,8 @@ public sealed partial class MainWindow : Window
             _pageHost.Children.Add(SettingsLink("Правила трафика", "Пресеты, QUIC и обработка UDP", Nx.Icons.Tune, "traffic-rules"));
             _pageHost.Children.Add(SettingsLink("Пользовательские правила", "Домены, IP/CIDR, порты и процессы Windows", Nx.Icons.FolderOpen, "route-rules"));
             _pageHost.Children.Add(SettingsLink("Rule-set и георесурсы", "Удалённые списки правил sing-box", Nx.Icons.Public, "geo"));
-            _pageHost.Children.Add(SettingsLink("Журналы", "Уровень логирования, срок хранения и журнал ядра", Nx.Icons.FolderOpen, "logs"));
+            _pageHost.Children.Add(SettingsLink("Защита Windows", "WFP Kill Switch и блокировка трафика вне VPN", Nx.Icons.Shield, "security"));
+            _pageHost.Children.Add(SettingsLink("Журналы", "Уровень логирования, срок хранения и журнал приложения/ядра", Nx.Icons.FolderOpen, "logs"));
             _pageHost.Children.Add(SettingsLink("Резервная копия", "Зашифрованный экспорт и восстановление .nxb", Nx.Icons.Lock, "backup"));
             _pageHost.Children.Add(SettingsLink("Разрешения Windows", "Права администратора и системный TUN-адаптер", Nx.Icons.Shield, "permissions"));
             _pageHost.Children.Add(SettingsLink("О программе", "Версия, движок и сведения о совместимости", Nx.Icons.Settings, "about"));
@@ -1616,6 +2023,7 @@ public sealed partial class MainWindow : Window
             case "traffic-rules": BuildTrafficRuleSettings(settings); break;
             case "route-rules": BuildCustomRouteSettings(settings); break;
             case "geo": BuildRemoteRuleSetSettings(settings); break;
+            case "security": BuildWindowsSecuritySettings(settings); break;
             case "logs": BuildLogSettings(settings); break;
             case "backup": BuildBackupSettings(); break;
             case "permissions": BuildPermissionSettings(); break;
@@ -1683,6 +2091,11 @@ public sealed partial class MainWindow : Window
         "tcp" => "TCP", "icmp" => "ICMP", "proxy_get" => "Proxy GET", "proxy_head" => "Proxy HEAD",
         "default" => "По умолчанию / избранные", "none" => "Без сортировки", "ping" => "По задержке",
         "double" => "Double · два запроса", "keepalive" => "KeepAlive · соединение открыто",
+        "0" when context == "Хранить журнал приложения" => "Не хранить",
+        "1" when context == "Хранить журнал приложения" => "1 час",
+        "6" when context == "Хранить журнал приложения" => "6 часов",
+        "24" when context == "Хранить журнал приложения" => "24 часа",
+        "168" when context == "Хранить журнал приложения" => "7 дней",
         "scale" => "Шкала", "both" => "Число + шкала", "dots" => "Точки",
         "all" when context == "Фильтр по задержке" => "Все", "fast" => "≤100 мс", "medium" => "101–200 мс", "slow" => ">200 мс", "untested" => "Без замера",
         "classic" => "Классический", "compact" => "Компактный",
@@ -1744,8 +2157,9 @@ public sealed partial class MainWindow : Window
         dns.Children.Add(SectionTitle("DNS"));
         dns.Children.Add(SettingsChoice("DNS-провайдер", ["cloudflare", "google", "quad9"], settings.DnsMode, async v => { settings.DnsMode = v; await SaveSettingsAndNotify("DNS"); }));
         dns.Children.Add(SettingsChoice("Протокол удалённого DNS", ["https", "tls", "quic", "h3", "udp"], settings.RemoteDnsProtocol, async v => { settings.RemoteDnsProtocol = v; await SaveSettingsAndNotify("DNS"); }));
-        dns.Children.Add(SettingsChoice("Стратегия DNS", ["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"], settings.DnsStrategy, async v => { settings.DnsStrategy = v; await SaveSettingsAndNotify("DNS"); }));
-        dns.Children.Add(SettingToggle("Локальный DNS", "Использовать системный DNS-резолвер Windows как финальный DNS-сервер sing-box.", settings.LocalDnsEnabled, async v => { settings.LocalDnsEnabled = v; await SaveSettingsAndNotify("DNS"); }));
+        dns.Children.Add(SettingToggle("Предпочитать IPv6", "Использовать IPv6 как приоритет для новых DNS-запросов; ручная стратегия DNS ниже может уточнить режим.", settings.PreferIpv6, async v => { settings.PreferIpv6 = v; settings.DnsStrategy = v ? "prefer_ipv6" : "prefer_ipv4"; await SaveSettingsAndNotify("DNS"); RenderCurrentPage(); }));
+        dns.Children.Add(SettingsChoice("Стратегия DNS", ["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"], settings.DnsStrategy, async v => { settings.DnsStrategy = v; settings.PreferIpv6 = v is "prefer_ipv6" or "ipv6_only"; await SaveSettingsAndNotify("DNS"); RenderCurrentPage(); }));
+        dns.Children.Add(SettingToggle("Локальный DNS", "Использовать системный DNS-резолвер Windows как финальный DNS-сервер sing-box. При активном WFP Kill Switch DNS-запросы вне TUN не проходят; используйте удалённый DNS, если системный резолвер недоступен через VPN.", settings.LocalDnsEnabled, async v => { settings.LocalDnsEnabled = v; await SaveSettingsAndNotify("DNS"); }));
         dns.Children.Add(SettingToggle("FakeIP DNS", "Включить FakeIP и обратное сопоставление DNS.", settings.FakeDnsEnabled, async v => { settings.FakeDnsEnabled = v; await SaveSettingsAndNotify("DNS"); }));
         dns.Children.Add(SettingToggle("Использовать DNS из импортированного JSON", "Сохраняет настройку совместимости с Android; активный режим зависит от структуры импортированного профиля.", settings.UseImportedJsonDns, async v => { settings.UseImportedJsonDns = v; await SaveSettingsAndNotify("DNS"); }));
         var remoteAddress = SettingsInput(settings.RemoteDnsAddress, "1.1.1.1");
@@ -1766,6 +2180,23 @@ public sealed partial class MainWindow : Window
         }, true));
         root.Children.Add(Card(dns));
 
+        var latency = new StackPanel { Spacing = 8 };
+        latency.Children.Add(SectionTitle("ТЕСТОВЫЙ URL ДЛЯ АВТОВЫБОРА СЕРВЕРА"));
+        latency.Children.Add(Nx.Label("Отдельный HTTPS URL для проверки доступности через временно запущенный туннель. Не путать с URL на странице «Проверка задержки».", 11, Nx.Muted, wrap: true));
+        var latencyUrl = SettingsInput(settings.LatencyTestUrl, "https://www.gstatic.com/generate_204");
+        latency.Children.Add(latencyUrl);
+        latency.Children.Add(ActionButton("Сохранить URL авто-проверки", async () =>
+        {
+            if (!Uri.TryCreate(latencyUrl.Text?.Trim(), UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || string.IsNullOrWhiteSpace(uri.Host) || !string.IsNullOrEmpty(uri.UserInfo))
+            {
+                await ShowMessageAsync("Некорректный URL", "Укажите HTTPS URL без имени пользователя и пароля.");
+                return;
+            }
+            settings.LatencyTestUrl = uri.AbsoluteUri;
+            await SaveSettingsAndNotify("Автовыбор сервера");
+        }, true));
+        root.Children.Add(Card(latency));
+
         var tun = new StackPanel { Spacing = 10 };
         tun.Children.Add(SectionTitle("TUN И МАРШРУТИЗАЦИЯ"));
         tun.Children.Add(SettingToggle("Обход локальной сети", "Частные IPv4/IPv6-сети будут направляться напрямую.", settings.BypassLan, async v => { settings.BypassLan = v; await SaveSettingsAndNotify("TUN"); }));
@@ -1781,10 +2212,33 @@ public sealed partial class MainWindow : Window
         tun.Children.Add(excludedCidrs.Card);
         tun.Children.Add(ActionButton("Сохранить TUN", async () =>
         {
-            if (int.TryParse(mtu.Text, out var n)) settings.Mtu = Math.Clamp(n, 1280, 9000);
-            settings.TunIpv4Cidr = v4.Text?.Trim() ?? settings.TunIpv4Cidr;
-            settings.TunIpv6Cidr = v6.Text?.Trim() ?? settings.TunIpv6Cidr;
-            settings.ExcludedRouteCidrs = ParseLines(excludedCidrs.Input.Text);
+            if (!int.TryParse(mtu.Text, out var n) || n is < 1280 or > 9000)
+            {
+                await ShowMessageAsync("Некорректный MTU", "Введите значение от 1280 до 9000 байт.");
+                return;
+            }
+            var ipv4 = v4.Text?.Trim() ?? string.Empty;
+            var ipv6 = v6.Text?.Trim() ?? string.Empty;
+            if (!IsValidCidr(ipv4, AddressFamily.InterNetwork))
+            {
+                await ShowMessageAsync("Некорректный IPv4 CIDR", "Укажите IPv4-адрес и префикс от 0 до 32, например 172.19.0.1/30.");
+                return;
+            }
+            if (!IsValidCidr(ipv6, AddressFamily.InterNetworkV6))
+            {
+                await ShowMessageAsync("Некорректный IPv6 CIDR", "Укажите IPv6-адрес и префикс от 0 до 128, например fdfe:dcba:9876::1/126.");
+                return;
+            }
+            var excluded = ParseLines(excludedCidrs.Input.Text).Distinct(StringComparer.OrdinalIgnoreCase).Take(64).ToList();
+            if (excluded.Any(value => !IsValidCidr(value, null)))
+            {
+                await ShowMessageAsync("Некорректный CIDR", "Каждое исключение должно быть IP-адресом или сетью с корректным префиксом, например 192.168.0.0/16.");
+                return;
+            }
+            settings.Mtu = n;
+            settings.TunIpv4Cidr = ipv4;
+            settings.TunIpv6Cidr = ipv6;
+            settings.ExcludedRouteCidrs = excluded;
             await SaveSettingsAndNotify("TUN");
         }, true));
         root.Children.Add(Card(tun));
@@ -1904,7 +2358,7 @@ public sealed partial class MainWindow : Window
         }));
         stack.Children.Add(SettingsChoice("Отображение задержки", ["numeric", "scale", "both", "dots"], settings.PingDisplayMode, async value => { settings.PingDisplayMode = value; await SaveSettingsAndNotify("Отображение ping"); RenderCurrentPage(); }));
         stack.Children.Add(SectionTitle("ПРОВЕРКА АКТИВНОГО VPN"));
-        stack.Children.Add(Nx.Label("GET/HEAD отправляется через обычный сетевой маршрут Windows. При подключённом Tornex TUN-трафик клиента проходит через активный туннель.", 11, Nx.Muted, wrap: true));
+        stack.Children.Add(Nx.Label("GET/HEAD проверяет текущий активный туннель отдельным HTTPS-запросом. Для проверки конкретных UDP-серверов (Hysteria2/TUIC/WireGuard) используется временный sing-box outbound и реальный запрос через него.", 11, Nx.Muted, wrap: true));
         stack.Children.Add(ActionButton(_tunnelProbeRunning ? "Проверяем…" : "Проверить активный туннель", ProbeCurrentTunnelAsync, true));
         if (!string.IsNullOrWhiteSpace(_tunnelProbeResult))
             stack.Children.Add(Nx.Label(_tunnelProbeResult, 12, _tunnelProbeResult.StartsWith("Ошибка", StringComparison.OrdinalIgnoreCase) ? Nx.Red : Nx.Green, wrap: true));
@@ -1993,13 +2447,17 @@ public sealed partial class MainWindow : Window
             RenderCurrentPage();
         }));
         appearance.Children.Add(SettingToggle("Закреплять кнопку подключения", "Отображать кнопку подключения на главном экране в закреплённой области.", settings.PinConnectionButton, async v => { settings.PinConnectionButton = v; await SaveSettingsAndNotify("Интерфейс"); }));
-        appearance.Children.Add(SettingToggle("Показывать монитор памяти", "Показывать доступный системный индикатор памяти на главном экране.", settings.ShowMemoryMonitor, async v => { settings.ShowMemoryMonitor = v; await SaveSettingsAndNotify("Интерфейс"); }));
+        appearance.Children.Add(SettingToggle("Показывать монитор памяти", "Показывать текущую рабочую память процесса Tornex на главном экране.", settings.ShowMemoryMonitor, async v => { settings.ShowMemoryMonitor = v; await SaveSettingsAndNotify("Интерфейс"); RenderCurrentPage(); }));
+        appearance.Children.Add(SettingToggle("Динамический цвет Windows (аналог Material You)", "Использовать системный цвет выделения Windows как основной акцент Tornex. Android берёт палитру из обоев, Windows предоставляет системный акцент.", settings.MaterialYouEnabled, async v => { settings.MaterialYouEnabled = v; ApplyThemeFromSettings(); await SaveSettingsAndNotify("Цветовая схема"); RenderCurrentPage(); }));
+        appearance.Children.Add(Nx.Label("Виброотклик Android сохраняется при импорте/экспорте настроек, но обычные устройства Windows не предоставляют универсальный API вибрации для мыши и клавиатуры. На экране ПК эта аппаратная функция не эмулируется звуком.", 10, Nx.Muted, wrap: true));
         appearance.Children.Add(SettingToggle("Прокручивать длинные названия", "Включить прокрутку длинных названий профилей вместо обрезки.", settings.ScrollLongNames, async v => { settings.ScrollLongNames = v; await SaveSettingsAndNotify("Интерфейс"); }));
         appearance.Children.Add(SettingToggle("Не выключать экран при активном VPN", "Пока окно Tornex активно и VPN подключён, Windows не будет выключать дисплей по таймеру простоя.", settings.KeepScreenOnWhileConnected, async v => { settings.KeepScreenOnWhileConnected = v; await SaveSettingsAndNotify("Интерфейс"); UpdateDisplayAwakeRequest(); }));
         root.Children.Add(Card(appearance));
 
         var behaviour = new StackPanel { Spacing = 10 };
         behaviour.Children.Add(SectionTitle("ПОВЕДЕНИЕ"));
+        behaviour.Children.Add(SettingToggle("Сворачивать в системный трей", "При закрытии окна оставлять Tornex и активный VPN в области уведомлений Windows. Команда «Выход» в меню трея завершает приложение.", settings.MinimizeToTray, async v => { settings.MinimizeToTray = v; await SaveSettingsAndNotify("Поведение"); }));
+        behaviour.Children.Add(SettingToggle("Показывать скорость в уведомлении", "На Windows эквивалент постоянного уведомления Android — подсказка и строка состояния в системном трее. Показывать текущие входящую и исходящую скорости.", settings.ShowSpeedInNotification, async v => { settings.ShowSpeedInNotification = v; await SaveSettingsAndNotify("Поведение"); UpdateTrayMenu(); }));
         behaviour.Children.Add(SettingToggle("Автоматическое переподключение", "Перезапускать sing-box после неожиданного завершения ядра.", settings.AutoReconnect, async v => { settings.AutoReconnect = v; await SaveSettingsAndNotify("Поведение"); }));
         behaviour.Children.Add(SettingToggle("Подключаться при запуске", "Автоматически запускать VPN после открытия клиента.", settings.AutoConnectOnLaunch, async v => { settings.AutoConnectOnLaunch = v; await SaveSettingsAndNotify("Поведение"); }));
         behaviour.Children.Add(SettingToggle("Подключаться к последнему выбранному серверу", "При выключении настройки выбирается первый доступный сервер в списке.", settings.ConnectToLastUsed, async v => { settings.ConnectToLastUsed = v; await SaveSettingsAndNotify("Поведение"); }));
@@ -2046,13 +2504,96 @@ public sealed partial class MainWindow : Window
 
     private void BuildUrlSettings()
     {
-        var root = SettingsSection("URL-схемы и импорт", "Импорт ссылок и файлов в настольной версии");
+        var root = SettingsSection("URL-схемы и импорт", "Внешний импорт и команды управления — эквивалент Android intent/deep-link");
         root.Children.Add(Card(Nx.Column(8,
-            Nx.Label("Windows-импорт", 14, Nx.Text, FontWeight.SemiBold),
-            Nx.Label("Клиент поддерживает импорт из буфера обмена и импорт файлов через системный диалог. URI-схемы Android (например, intent/deep link) здесь не регистрируются: для Windows требуется отдельная установка обработчика в реестре или через установщик.", 12, Nx.Muted, wrap: true),
+            Nx.Label("Импорт из Windows", 14, Nx.Text, FontWeight.SemiBold),
+            Nx.Label("При регистрации URL-обработчиков Windows сможет открывать в Tornex ссылки профилей, HTTPS-подписки, rule-set, маршруты и команды управления. Также можно импортировать конфигурацию из буфера обмена или файла.", 12, Nx.Muted, wrap: true),
             ActionButton("Импортировать из буфера обмена", ImportFromClipboardAsync, true),
             ActionButton("Импортировать файл", ImportFromFileAsync, false))));
+
+        var registration = new StackPanel { Spacing = 8 };
+        registration.Children.Add(SectionTitle("РЕГИСТРАЦИЯ ОБРАБОТЧИКОВ WINDOWS"));
+        var registered = UrlProtocolRegistration.GetRegisteredSchemes();
+        registration.Children.Add(Nx.Label(
+            registered.Count == 0 ? "Схемы ещё не зарегистрированы для текущего пользователя Windows."
+                : "Зарегистрированы: " + string.Join(", ", registered), 11, Nx.Muted, wrap: true));
+        registration.Children.Add(Nx.Label("Внимание: регистрация может заменить существующий обработчик этих схем в текущей учётной записи Windows. Действие выполняется только после нажатия кнопки и не требует прав администратора.", 10, Nx.Amber, wrap: true));
+        registration.Children.Add(ActionButton("Зарегистрировать Android-совместимые URL-схемы", async () =>
+        {
+            var confirm = await ConfirmAsync("Зарегистрировать URI-обработчики?",
+                "Будут зарегистрированы tornex, incy, v2raytun и схемы VLESS/VMess/Trojan/Shadowsocks/Hysteria2/TUIC/AnyTLS. При наличии другого клиента Windows может изменить приложение, открывающее такие ссылки.",
+                "Зарегистрировать");
+            if (!confirm) return;
+            try
+            {
+                UrlProtocolRegistration.RegisterForCurrentUser();
+                await ShowMessageAsync("Регистрация завершена", "URL-схемы зарегистрированы для текущего пользователя Windows. Теперь можно открывать ссылки прямо из браузера и других приложений.");
+            }
+            catch (Exception ex) { await ShowMessageAsync("Не удалось зарегистрировать схемы", ex.Message); }
+            RenderCurrentPage();
+        }, true));
+        registration.Children.Add(ActionButton("Удалить обработчики Tornex", async () =>
+        {
+            var confirm = await ConfirmAsync("Удалить URL-обработчики Tornex?", "Будут удалены только те HKCU-обработчики, которые сейчас указывают на TornexVPN.exe или TornexVPN.dll. Обработчики других приложений не затрагиваются.", "Удалить");
+            if (!confirm) return;
+            try
+            {
+                UrlProtocolRegistration.UnregisterForCurrentUser();
+                await ShowMessageAsync("Обработчики удалены", "Регистрация Tornex для текущего пользователя Windows удалена.");
+            }
+            catch (Exception ex) { await ShowMessageAsync("Не удалось удалить обработчики", ex.Message); }
+            RenderCurrentPage();
+        }, false));
+        root.Children.Add(Card(registration));
+
+        var imports = new (string Title, string Uri)[]
+        {
+            ("Импорт конфигурации Tornex", "tornex://import?url={URL_ENCODED}"),
+            ("Импорт подписки", "tornex://import?url={HTTPS_URL_ENCODED}"),
+            ("Импорт V2RayTun", "v2raytun://import/{CONFIG_KEY}"),
+            ("Импорт INCY Base64", "incy://import/{BASE64_TEXT}"),
+            ("Добавить подписку INCY", "incy://add/{URL_ENCODED_HTTPS_URL}"),
+            ("Импорт rule-set", "v2raytun://import-ruleset/{URL_ENCODED}"),
+            ("Импорт правил маршрутизации", "v2raytun://import_route/{BASE64_JSON}"),
+            ("Добавить маршруты INCY", "incy://routing/add/{BASE64_JSON}"),
+            ("Добавить и применить маршруты INCY", "incy://routing/onadd/{BASE64_JSON}")
+        };
+        var commands = new (string Title, string Uri)[]
+        {
+            ("Подключить", "tornex://control/start"), ("Открыть и подключить INCY", "incy://open"),
+            ("Подключить INCY", "incy://connect"), ("Отключить", "tornex://control/stop"),
+            ("Отключить INCY", "incy://disconnect"), ("Закрыть соединение INCY", "incy://close"),
+            ("Перезапустить службу", "tornex://control/restart"), ("Переключить VPN", "tornex://control/toggle"),
+            ("Переключить VPN INCY", "incy://toggle"), ("Обновить подписки", "tornex://control/update")
+        };
+        AddUriRows(root, "ИМПОРТ И КОНФИГУРАЦИИ", imports);
+        AddUriRows(root, "УПРАВЛЕНИЕ VPN", commands);
+        root.Children.Add(Card(Nx.Label("Ссылки активируются только по явному действию пользователя. URI-команды не создают сетевой интерфейс управления и не открывают удалённый порт.", 11, Nx.Muted, wrap: true)));
         _pageHost.Children.Add(root);
+    }
+
+    private void AddUriRows(StackPanel root, string title, IReadOnlyList<(string Title, string Uri)> rows)
+    {
+        var stack = new StackPanel { Spacing = 8 };
+        stack.Children.Add(SectionTitle(title));
+        foreach (var (label, uri) in rows)
+        {
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            row.Children.Add(Nx.Column(3, Nx.Label(label, 12, Nx.Text, FontWeight.SemiBold), Nx.Label(uri, 10, Nx.Muted, wrap: true)));
+            var copy = ActionButton("Копировать", async () => await CopyTextToClipboardAsync(uri), false, compact: true);
+            Grid.SetColumn(copy, 1);
+            row.Children.Add(copy);
+            stack.Children.Add(Card(row, 10));
+        }
+        root.Children.Add(Card(stack));
+    }
+
+    private async Task CopyTextToClipboardAsync(string value)
+    {
+        var clipboard = GetTopLevel(this)?.Clipboard;
+        if (clipboard is null) { await ShowMessageAsync("Буфер обмена", "Буфер обмена Windows недоступен."); return; }
+        await clipboard.SetTextAsync(value);
+        _messageLine.Text = "Скопировано в буфер обмена: " + value;
     }
 
     private void BuildTrafficRuleSettings(AppSettings settings)
@@ -2172,10 +2713,46 @@ public sealed partial class MainWindow : Window
         RenderCurrentPage();
     }
 
+    private static readonly (string Name, string Tag, string Url, string Outbound)[] CommunityRuleSetCatalog =
+    [
+        ("Китай · домены напрямую", "geosite-cn", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs", "direct"),
+        ("Китай · IP напрямую", "geoip-cn", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs", "direct"),
+        ("Реклама и трекеры · блокировать", "geosite-category-ads-all", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ads-all.srs", "block"),
+        ("YouTube · через VPN", "geosite-youtube", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/youtube.srs", "proxy"),
+        ("Twitter / X · через VPN", "geosite-twitter", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/twitter.srs", "proxy"),
+        ("TikTok · через VPN", "geosite-tiktok", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/tiktok.srs", "proxy"),
+        ("Telegram · через VPN", "geosite-telegram", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/telegram.srs", "proxy"),
+        ("Netflix · через VPN", "geosite-netflix", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/netflix.srs", "proxy"),
+        ("Google · через VPN", "geosite-google", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/google.srs", "proxy")
+    ];
+
     private void BuildRemoteRuleSetSettings(AppSettings settings)
     {
         var root = SettingsSection("Rule-set и георесурсы", "Удалённые наборы правил для маршрутизатора sing-box");
-        root.Children.Add(Card(Nx.Label("Наборы скачиваются ядром sing-box по URL. Используйте только доверенные источники; tag должен быть уникальным.", 12, Nx.Muted, wrap: true)));
+        root.Children.Add(Card(Nx.Label("Наборы скачиваются ядром sing-box по URL. Используйте только доверенные источники; tag должен быть уникальным. Поддерживаются бинарные SRS и исходный JSON rule-set.", 12, Nx.Muted, wrap: true)));
+        var catalog = new StackPanel { Spacing = 8 };
+        catalog.Children.Add(SectionTitle("КАТАЛОГ META CUBEX"));
+        foreach (var item in CommunityRuleSetCatalog)
+        {
+            var exists = settings.RemoteRuleSets.Any(x => x.Tag.Equals(item.Tag, StringComparison.OrdinalIgnoreCase) || x.Url.Equals(item.Url, StringComparison.OrdinalIgnoreCase));
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            row.Children.Add(Nx.Column(3,
+                Nx.Label(item.Name, 12, Nx.Text, FontWeight.SemiBold, wrap: true),
+                Nx.Label($"{item.Tag} · {item.Outbound.ToUpperInvariant()}", 10, Nx.Muted),
+                Nx.Label(item.Url, 9, Nx.Muted, wrap: true)));
+            var add = ActionButton(exists ? "Добавлен" : "Добавить", async () =>
+            {
+                if (settings.RemoteRuleSets.Count >= 20) { await ShowMessageAsync("Лимит rule-set", "В Windows-клиенте разрешено не более 20 удалённых наборов."); return; }
+                if (settings.RemoteRuleSets.Any(x => x.Tag.Equals(item.Tag, StringComparison.OrdinalIgnoreCase) || x.Url.Equals(item.Url, StringComparison.OrdinalIgnoreCase))) return;
+                settings.RemoteRuleSets.Add(new RemoteRuleSet { Tag = item.Tag, Url = item.Url, Format = "binary", Outbound = item.Outbound });
+                await SaveSettingsAndNotify("Rule-set");
+                RenderCurrentPage();
+            }, false, compact: true);
+            add.IsEnabled = !exists && settings.RemoteRuleSets.Count < 20;
+            Grid.SetColumn(add, 1); row.Children.Add(add);
+            catalog.Children.Add(Card(row, 10));
+        }
+        root.Children.Add(Card(catalog));
         foreach (var set in settings.RemoteRuleSets.ToList())
         {
             var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto") };
@@ -2220,17 +2797,59 @@ public sealed partial class MainWindow : Window
 
     private void BuildLogSettings(AppSettings settings)
     {
+        StartupLog.SetRetentionHours(settings.LogRetentionHours);
         var root = SettingsSection("Журналы", "Диагностика работы VPN-ядра и приложения");
         var stack = new StackPanel { Spacing = 10 };
         stack.Children.Add(SettingsChoice("Уровень логирования sing-box", ["trace", "debug", "info", "warn", "error", "fatal", "panic"], settings.LogLevel, async v => { settings.LogLevel = v; await SaveSettingsAndNotify("Журналы"); }));
+        stack.Children.Add(SettingsChoice("Хранить журнал приложения", ["0", "1", "6", "24", "168"], settings.LogRetentionHours.ToString(), async v =>
+        {
+            if (int.TryParse(v, out var hours)) settings.LogRetentionHours = hours;
+            StartupLog.SetRetentionHours(settings.LogRetentionHours);
+            await SaveSettingsAndNotify("Журналы");
+            RenderCurrentPage();
+        }));
+        var appLog = new TextBox
+        {
+            Text = StartupLog.ReadRecent(250), IsReadOnly = true, AcceptsReturn = true,
+            TextWrapping = TextWrapping.NoWrap, Height = 240, FontSize = 10,
+            FontFamily = new FontFamily("Consolas"),
+            Background = Brush(SurfaceHigh), Foreground = Brush(Ink), BorderBrush = Brush(Line), BorderThickness = new Thickness(1)
+        };
+        // В Avalonia прокрутка TextBox задаётся attached properties ScrollViewer, а не WPF-свойствами TextBox.
+        ScrollViewer.SetVerticalScrollBarVisibility(appLog, ScrollBarVisibility.Auto);
+        ScrollViewer.SetHorizontalScrollBarVisibility(appLog, ScrollBarVisibility.Auto);
+        stack.Children.Add(SectionTitle("ЖУРНАЛ СОБЫТИЙ ПРИЛОЖЕНИЯ"));
+        stack.Children.Add(appLog);
+        stack.Children.Add(ActionButton("Обновить журнал приложения", () => appLog.Text = StartupLog.ReadRecent(250), false));
+        stack.Children.Add(ActionButton("Очистить журнал приложения", async () =>
+        {
+            if (!await ConfirmAsync("Очистить журнал приложения?", "События запуска и ошибки Tornex будут удалены.")) return;
+            StartupLog.Clear(); appLog.Text = "";
+        }, false));
         stack.Children.Add(ActionButton("Открыть журнал sing-box", () =>
         {
             Directory.CreateDirectory(_store.DataDirectory);
             if (!File.Exists(_engine.LogPath)) File.WriteAllText(_engine.LogPath, "Tornex VPN · журнал пока пуст.");
             OpenExternal(_engine.LogPath);
         }, true));
-        stack.Children.Add(Nx.Label("Файл: " + _engine.LogPath, 10, Nx.Muted, wrap: true));
+        stack.Children.Add(Nx.Label("Журнал приложения: " + StartupLog.LogPath, 10, Nx.Muted, wrap: true));
+        stack.Children.Add(Nx.Label("Журнал sing-box: " + _engine.LogPath, 10, Nx.Muted, wrap: true));
         stack.Children.Add(Nx.Label("Каталог данных: " + _store.DataDirectory, 10, Nx.Muted, wrap: true));
+        root.Children.Add(Card(stack));
+        _pageHost.Children.Add(root);
+    }
+
+    private void BuildWindowsSecuritySettings(AppSettings settings)
+    {
+        var root = SettingsSection("Защита Windows", "Системная блокировка исходящего трафика через Windows Filtering Platform");
+        var stack = new StackPanel { Spacing = 10 };
+        stack.Children.Add(Nx.Label("WFP Kill Switch разрешает только VPN endpoint, loopback, настроенный DNS bootstrap, системный DHCP и IPv6 Neighbor Discovery, при необходимости локальные сети и интерфейс TornexVPN TUN. DNS-серверы Windows временно открываются только на время разрешения доменного имени VPN endpoint, после чего временные правила удаляются. Остальной IPv4/IPv6 исходящий трафик блокируется на транспортном и IP-уровнях.", 12, Nx.Muted, wrap: true));
+        stack.Children.Add(SettingToggle("Блокировать трафик вне VPN (WFP)", "Перед включением должен быть выбран сервер с определяемым IP/портом. Если подключение оборвётся, прямой трафик останется заблокирован, пока WFP не отключён или не восстановлено подключение.", settings.KillSwitchEnabled, SetKillSwitchEnabledAsync));
+        stack.Children.Add(Nx.Label(_engine.KillSwitchIsActive
+            ? "Состояние: фильтры WFP активны."
+            : settings.KillSwitchEnabled ? "Состояние: настройка включена, но фильтры сейчас не активны. Проверьте запуск от администратора и журнал." : "Состояние: выключен.", 12, _engine.KillSwitchIsActive ? Nx.Green : settings.KillSwitchEnabled ? Nx.Amber : Nx.Muted, wrap: true));
+        stack.Children.Add(Nx.Label("Важно: текущая реализация использует динамическую WFP-сессию. Windows автоматически удаляет её фильтры при завершении/аварии процесса Tornex. Для защиты даже после аварии приложения нужен отдельный Windows Service и установщик с механизмом восстановления; этот ZIP их не устанавливает.", 11, Nx.Muted, wrap: true));
+        stack.Children.Add(Nx.Label("Для разрешения локального доступа можно включить «Обход локальной сети» в разделе «Трафик и движок». DNS-серверы Windows не остаются в постоянном allow-list: краткосрочное разрешение DNS выдаётся только на время определения адреса VPN-сервера.", 11, Nx.Muted, wrap: true));
         root.Children.Add(Card(stack));
         _pageHost.Children.Add(root);
     }
@@ -2246,15 +2865,107 @@ public sealed partial class MainWindow : Window
         _pageHost.Children.Add(root);
     }
 
+    private static Control SetGridColumn(Control control, int column)
+    {
+        Grid.SetColumn(control, column);
+        return control;
+    }
+
     private void BuildPermissionSettings()
     {
-        var root = SettingsSection("Разрешения Windows", "Доступ к TUN-адаптеру и системным маршрутам");
+        var root = SettingsSection("Разрешения Windows", "Доступы и системные компоненты для стабильной работы VPN");
+        var elevated = IsCurrentProcessAdministrator();
+        var coreExists = File.Exists(_engine.BinaryPath);
+        var networkAvailable = NetworkInterface.GetIsNetworkAvailable();
+
         root.Children.Add(Card(Nx.Column(8,
-            Nx.Label("Запуск от имени администратора", 14, Nx.Text, FontWeight.SemiBold),
-            Nx.Pill("Требуется для TUN", Nx.Amber),
-            Nx.Label("Приложение собрано с манифестом requireAdministrator: Windows должна показывать запрос UAC при запуске. Это необходимо для создания TUN-адаптера и изменения системных маршрутов.", 12, Nx.Muted, wrap: true),
-            Nx.Label("Если окно UAC было отменено или политика организации запрещает повышение прав, VPN-туннель не сможет запуститься. Android-разрешения VPN/уведомлений здесь неприменимы.", 12, Nx.Muted, wrap: true))));
+            new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+                Children =
+                {
+                    Nx.Label("Права администратора", 14, Nx.Text, FontWeight.SemiBold),
+                    SetGridColumn(Nx.Pill(elevated ? "Разрешено" : "Не повышен", elevated ? Nx.Green : Nx.Red), 1)
+                }
+            },
+            Nx.Label("Windows требует повышение UAC для создания системного TUN-адаптера, установки маршрутов и управления WFP. В отличие от Android, отдельного диалога разрешения VpnService здесь нет — решение принимает Windows при запуске приложения.", 12, Nx.Muted, wrap: true),
+            Nx.Label(elevated ? "Tornex запущен с административными правами." : "Текущий процесс не имеет административных прав. Перезапустите Tornex через «Запуск от имени администратора».", 11, elevated ? Nx.Green : Nx.Amber, wrap: true))));
+
+        root.Children.Add(Card(Nx.Column(8,
+            new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+                Children =
+                {
+                    Nx.Label("Сетевое ядро sing-box", 14, Nx.Text, FontWeight.SemiBold),
+                    SetGridColumn(Nx.Pill(coreExists ? "Найдено" : "Отсутствует", coreExists ? Nx.Green : Nx.Red), 1)
+                }
+            },
+            Nx.Label(coreExists ? _engine.BinaryPath : "Файл runtime\\sing-box.exe не найден. VPN не сможет запуститься без ядра.", 11, Nx.Muted, wrap: true),
+            ActionButton("Открыть папку приложения", () => { OpenShellTarget(AppContext.BaseDirectory); return Task.CompletedTask; }, false))));
+
+        root.Children.Add(Card(Nx.Column(8,
+            new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+                Children =
+                {
+                    Nx.Label("Состояние сети", 14, Nx.Text, FontWeight.SemiBold),
+                    SetGridColumn(Nx.Pill(networkAvailable ? "Доступна" : "Нет подключения", networkAvailable ? Nx.Green : Nx.Amber), 1)
+                }
+            },
+            Nx.Label("Windows сообщает о наличии хотя бы одного сетевого интерфейса с доступом к сети. Это не заменяет проверку HTTPS через VPN-туннель.", 11, Nx.Muted, wrap: true),
+            ActionButton("Открыть параметры сети", () => { OpenShellTarget("ms-settings:network-status"); return Task.CompletedTask; }, false))));
+
+        root.Children.Add(Card(Nx.Column(8,
+            Nx.Label("Windows Filtering Platform (WFP)", 14, Nx.Text, FontWeight.SemiBold),
+            Nx.Pill(_engine.KillSwitchIsActive ? "Фильтры активны" : "Kill Switch отключён", _engine.KillSwitchIsActive ? Nx.Green : Nx.Muted),
+            Nx.Label("WFP используется для Kill Switch и ограничения исходящего трафика. Чтобы проверить правила Защитника Windows, откройте системный брандмауэр. Не создавайте параллельные блокирующие правила вручную: они могут нарушить работу VPN.", 12, Nx.Muted, wrap: true),
+            ActionButton("Открыть брандмауэр Windows", () => { OpenControlPanel("Microsoft.WindowsDefenderFirewall"); return Task.CompletedTask; }, false))));
+
+        root.Children.Add(Card(Nx.Column(8,
+            Nx.Label("Уведомления и фоновая работа", 14, Nx.Text, FontWeight.SemiBold),
+            Nx.Label("Постоянное уведомление Android заменено значком Tornex в системном трее Windows. Закрытие окна не завершает туннель, когда включено «Сворачивать в системный трей». Автозапуск Windows и разрешения уведомлений управляются операционной системой.", 12, Nx.Muted, wrap: true),
+            ActionButton("Параметры уведомлений Windows", () => { OpenShellTarget("ms-settings:notifications"); return Task.CompletedTask; }, false),
+            ActionButton("Приложения автозагрузки Windows", () => { OpenShellTarget("ms-settings:startupapps"); return Task.CompletedTask; }, false))));
         _pageHost.Children.Add(root);
+    }
+
+    private static bool IsCurrentProcessAdministrator()
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch { return false; }
+    }
+
+    private static void OpenControlPanel(string applet)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("control.exe") { Arguments = "/name " + applet, UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            StartupLog.Write("Не удалось открыть апплет панели управления: " + applet, ex);
+            throw;
+        }
+    }
+
+    private static void OpenShellTarget(string target)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            StartupLog.Write("Не удалось открыть системный раздел Windows: " + target, ex);
+            throw;
+        }
     }
 
     private void BuildAboutSettings()
@@ -2608,6 +3319,15 @@ public sealed partial class MainWindow : Window
     private async Task ToggleConnectionAsync()
     {
         if (_busy) return;
+        if (_engineStatus.State == TunnelState.Paused)
+        {
+            _busy = true;
+            RenderCurrentPage();
+            try { await _engine.ResumeAsync(); }
+            catch (Exception ex) { await ShowMessageAsync("Не удалось возобновить VPN", ex.Message); }
+            finally { _busy = false; RenderCurrentPage(); }
+            return;
+        }
         if (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting)
         {
             _busy = true;
@@ -2671,9 +3391,7 @@ public sealed partial class MainWindow : Window
                 FileTypeFilter = [new FilePickerFileType("VPN-профили") { Patterns = ["*.json", "*.conf", "*.txt", "*.uri"] }, FilePickerFileTypes.All]
             });
             if (files.Count == 0) return;
-            var path = files[0].Path.LocalPath;
-            var text = await File.ReadAllTextAsync(path);
-            await ImportTextAsync(text, Path.GetFileName(path));
+            await ImportFromPathAsync(files[0].Path.LocalPath);
         }
         catch (Exception ex) { await ShowMessageAsync("Импорт файла", ex.Message); }
     }
@@ -3142,7 +3860,7 @@ public sealed partial class MainWindow : Window
 
     private async Task RestartVpnAsync()
     {
-        if (_engineStatus.State is not (TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting))
+        if (_engineStatus.State is not (TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting))
         {
             await ShowMessageAsync("Перезапуск VPN", "VPN сейчас не подключён.");
             return;
@@ -3326,7 +4044,7 @@ public sealed partial class MainWindow : Window
         if (confirm != 0) return;
         var ids = failed.Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
         if (_snapshot.SelectedNodeId is not null && ids.Contains(_snapshot.SelectedNodeId) &&
-            (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting))
+            (_engineStatus.State is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting))
             await _engine.DisconnectAsync();
         _snapshot.Nodes.RemoveAll(n => ids.Contains(n.Id));
         foreach (var sub in _snapshot.Subscriptions) sub.NodeIds.RemoveAll(id => ids.Contains(id));
@@ -3396,7 +4114,7 @@ public sealed partial class MainWindow : Window
         if (_snapshot.Nodes.Count == 0 && _snapshot.Subscriptions.Count == 0) return;
         var confirm = await ChooseAsync("Удалить все серверы и подписки?", ["Удалить всё", "Отмена"]);
         if (confirm != 0) return;
-        if (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting)
+        if (_engineStatus.State is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting)
             await _engine.DisconnectAsync();
         _snapshot.Nodes.Clear(); _snapshot.Subscriptions.Clear(); _snapshot.SelectedNodeId = null; _probeSummaries.Clear();
         await SaveSnapshotAsync(); RenderCurrentPage();
@@ -3494,7 +4212,7 @@ public sealed partial class MainWindow : Window
                 if (confirm == 0)
                 {
                     if (_snapshot.SelectedNodeId == node.Id &&
-                        (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting))
+                        (_engineStatus.State is TunnelState.Running or TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting))
                         await _engine.DisconnectAsync();
                     _snapshot.Nodes.Remove(node);
                     foreach (var sub in _snapshot.Subscriptions) sub.NodeIds.RemoveAll(id => id == node.Id);
@@ -3535,62 +4253,206 @@ public sealed partial class MainWindow : Window
 
     private async Task AutoSelectServerAsync()
     {
-        if (_autoSelectRunning) return;
-        if (_snapshot.Nodes.Count == 0) { await ShowMessageAsync("Нет серверов", "Сначала импортируйте профили."); return; }
-        if (_snapshot.Settings.PingMethod is "proxy_get" or "proxy_head")
+        if (_autoSelectRunning || _probeRunning || _bulkProbeRunning || _busy) return;
+        var candidates = GetActiveNodes();
+        if (candidates.Count == 0)
         {
-            await ShowMessageAsync("Автовыбор сервера", "Proxy GET/HEAD измеряет активный туннель, а не отдельные узлы. Для автовыбора выберите TCP или ICMP в настройках проверки.");
+            await ShowMessageAsync("Нет серверов", "Нет включённых серверов для автовыбора. Добавьте сервер или включите подписку.");
             return;
         }
-        if (!_snapshot.Settings.AutoPingServers)
+
+        var originalSettings = _snapshot.Settings;
+        var previousSelectedId = _snapshot.SelectedNodeId;
+        AppSettings probeSettings;
+        try { probeSettings = CreateTunnelProbeSettings(originalSettings); }
+        catch (Exception ex)
         {
-            var first = _snapshot.Nodes.OrderByDescending(x => x.Favorite).ThenBy(x => x.Name).First();
-            _snapshot.SelectedNodeId = first.Id;
-            await SaveSnapshotAsync();
-            await ShowMessageAsync("Сервер выбран", $"{first.Name}\nАвтоматическая проверка отключена в настройках.");
-            RenderCurrentPage();
+            await ShowMessageAsync("Автовыбор сервера", ex.Message);
             return;
         }
-        var candidates = _snapshot.Nodes.Take(60).ToList();
-        _autoSelectRunning = true; _autoSelectProgress = 0; _autoSelectTotal = candidates.Count;
+        _autoSelectRunning = true;
+        _autoSelectProgress = 0;
+        _autoSelectTotal = candidates.Count;
+        _busy = true;
         RenderCurrentPage();
-        var results = new List<(NodeProfile Node, long Ms)>();
+
+        NodeProfile? selected = null;
+        long selectedTunnelLatency = 0;
+        string? selectedProbeHost = null;
+        string? failureReason = null;
+        var compatible = new List<NodeProfile>(candidates.Count);
+
         try
         {
-            foreach (var batch in candidates.Chunk(6))
+            // Сначала исключаем конфигурации, которые текущий sing-box не может собрать.
+            foreach (var node in candidates)
             {
-                _autoSelectProgress += batch.Length;
-                RenderCurrentPage();
-                var batchResults = await Task.WhenAll(batch.Select(async node =>
+                try
                 {
-                    var result = await ProbeNodeAsync(node, _snapshot.Settings);
-                    return (Node: node, Result: result);
-                }));
-                foreach (var item in batchResults)
+                    _ = SingBoxConfigFactory.Build(node, probeSettings);
+                    compatible.Add(node);
+                }
+                catch (Exception ex)
                 {
-                    item.Node.LastLatencyMs = item.Result.Milliseconds;
-                    item.Node.LastProbeStatus = item.Result.Summary;
-                    item.Node.LastProbeAt = DateTimeOffset.UtcNow;
-                    _probeSummaries[item.Node.Id] = item.Result.Summary;
-                    if (item.Result.Milliseconds is > 0) results.Add((item.Node, item.Result.Milliseconds.Value));
+                    node.LastProbeStatus = "Конфигурация не поддерживается: " + ex.Message;
+                    node.LastProbeAt = DateTimeOffset.UtcNow;
+                    _probeSummaries[node.Id] = node.LastProbeStatus;
                 }
             }
+
+            if (compatible.Count == 0)
+                throw new InvalidOperationException("Нет активных профилей, совместимых с текущим ядром sing-box. Подробности указаны в результатах серверов.");
+
+            // Как и в Android, ранее измеренная доступность узла задаёт порядок кандидатов,
+            // но окончательный выбор делается по реальному HTTPS-ответу через запущенный VPN.
+            var prioritized = compatible
+                .Select((node, index) => (Node: node, Index: index))
+                .OrderBy(item => item.Node.LastLatencyMs ?? long.MaxValue)
+                .ThenBy(item => item.Index)
+                .Select(item => item.Node)
+                .ToList();
+            _autoSelectTotal = prioritized.Count;
+            _autoSelectProgress = 0;
+
+            await _engine.DisconnectAsync();
+            await Task.Delay(300);
+
+            const int batchSize = 8;
+            var tested = 0;
+            foreach (var batch in prioritized.Chunk(batchSize))
+            {
+                var batchSuccesses = new List<(NodeProfile Node, long Milliseconds, string Host)>();
+                foreach (var node in batch)
+                {
+                    try
+                    {
+                        await _engine.ConnectAsync(node, probeSettings);
+                        if (_engine.Status.State != TunnelState.Running)
+                            throw new InvalidOperationException(_engine.Status.Message);
+
+                        var probe = await ProbeCurrentTunnelHttpWithFallbackAsync(probeSettings);
+                        batchSuccesses.Add((node, probe.Milliseconds, probe.Host));
+                        node.LastProbeStatus = $"Через VPN: HTTPS GET {probe.Milliseconds} мс · ответ от {probe.Host}";
+                        node.LastProbeAt = DateTimeOffset.UtcNow;
+                        _probeSummaries[node.Id] = node.LastProbeStatus;
+                    }
+                    catch (Exception ex)
+                    {
+                        node.LastProbeStatus = "Ошибка проверки через VPN: " + ex.Message;
+                        node.LastProbeAt = DateTimeOffset.UtcNow;
+                        _probeSummaries[node.Id] = node.LastProbeStatus;
+                    }
+                    finally
+                    {
+                        try { await _engine.DisconnectAsync(); }
+                        catch (Exception ex) { StartupLog.Write("Не удалось остановить пробное VPN-подключение", ex); }
+                        tested++;
+                        _autoSelectProgress = tested;
+                        RenderCurrentPage();
+                    }
+                }
+
+                // Поведение Android: достаточно первой группы, в которой найден рабочий VPN;
+                // внутри неё побеждает минимальная HTTPS-задержка через туннель.
+                if (batchSuccesses.Count > 0)
+                {
+                    var best = batchSuccesses.OrderBy(item => item.Milliseconds).First();
+                    selected = best.Node;
+                    selectedTunnelLatency = best.Milliseconds;
+                    selectedProbeHost = best.Host;
+                    break;
+                }
+            }
+
+            if (selected is null)
+                throw new InvalidOperationException("Не найден рабочий сервер: ни один кандидат не ответил на HTTPS-проверку через VPN.");
+
+            // Повторно запускаем победителя уже с настоящими настройками маршрутизации пользователя.
+            await _engine.ConnectAsync(selected, originalSettings);
+            if (_engine.Status.State != TunnelState.Running)
+                throw new InvalidOperationException("Победивший сервер не удалось повторно подключить: " + _engine.Status.Message);
+
+            _snapshot.SelectedNodeId = selected.Id;
         }
-        finally { _autoSelectRunning = false; }
-        var fastest = results.OrderBy(x => x.Ms).FirstOrDefault();
-        if (fastest.Node is null)
+        catch (Exception ex)
         {
-            var methodLabel = _snapshot.Settings.PingMethod.Equals("icmp", StringComparison.OrdinalIgnoreCase) ? "ICMP" : "TCP";
-            await ShowMessageAsync("Автовыбор", $"Не удалось получить успешный {methodLabel}-ответ ни от одного сервера. Для UDP-протоколов при TCP-методе выполняется только DNS-проверка.");
+            failureReason = "Автовыбор не выполнен: " + ex.Message;
+            selected = null;
         }
-        else
+        finally
         {
-            _snapshot.SelectedNodeId = fastest.Node.Id;
-            await SaveSnapshotAsync();
-            var methodLabel = _snapshot.Settings.PingMethod.Equals("icmp", StringComparison.OrdinalIgnoreCase) ? "ICMP" : "TCP";
-            await ShowMessageAsync("Сервер выбран", $"{fastest.Node.Name}\n{methodLabel}: {fastest.Ms} мс\n\nЭто проверка доступности узла, а не измерение скорости VPN-трафика.");
+            if (selected is null)
+            {
+                try { await _engine.DisconnectAsync(); }
+                catch (Exception ex) { StartupLog.Write("Не удалось остановить VPN после неудачного автовыбора", ex); }
+                _snapshot.SelectedNodeId = previousSelectedId is not null && _snapshot.Nodes.Any(node => node.Id == previousSelectedId)
+                    ? previousSelectedId : null;
+            }
+            try { await SaveSnapshotAsync(); }
+            catch (Exception ex) { StartupLog.Write("Не удалось сохранить результат автовыбора", ex); }
+            _autoSelectRunning = false;
+            _busy = false;
+            RenderCurrentPage();
         }
-        RenderCurrentPage();
+
+        if (selected is not null)
+            await ShowMessageAsync("Рабочий сервер найден", $"{selected.Name}\nHTTPS GET через VPN: {selectedTunnelLatency} мс\nОтвет от: {selectedProbeHost}. VPN оставлен подключённым.");
+        else if (!string.IsNullOrWhiteSpace(failureReason))
+            await ShowMessageAsync("Автовыбор сервера", failureReason);
+    }
+
+    private static AppSettings CreateTunnelProbeSettings(AppSettings settings)
+    {
+        var probe = settings.Clone();
+        var executableName = Path.GetFileName(Environment.ProcessPath ?? "TornexVPN.exe");
+        var selectedProcesses = probe.SelectedPackages;
+        switch (RoutingPolicyCompiler.NormalizeMode(probe.RoutingMode))
+        {
+            case RoutingPolicyCompiler.ModeInclude:
+                if (!selectedProcesses.Contains(executableName, StringComparer.OrdinalIgnoreCase))
+                {
+                    if (selectedProcesses.Count >= 500)
+                        throw new InvalidOperationException("Для проверки VPN в режиме «Только выбранные» нужно освободить место в списке процессов (максимум 500).");
+                    selectedProcesses.Add(executableName);
+                }
+                break;
+            case RoutingPolicyCompiler.ModeExclude:
+                selectedProcesses.RemoveAll(name => name.Equals(executableName, StringComparison.OrdinalIgnoreCase));
+                break;
+        }
+        return probe;
+    }
+
+    private static async Task<(long Milliseconds, string Host)> ProbeCurrentTunnelHttpWithFallbackAsync(AppSettings settings)
+    {
+        var urls = new[]
+        {
+            settings.PingTestUrl,
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            "https://www.gstatic.com/generate_204",
+            "https://cp.cloudflare.com/generate_204"
+        }.Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.OrdinalIgnoreCase);
+        Exception? lastError = null;
+        foreach (var url in urls)
+        {
+            try
+            {
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                    string.IsNullOrWhiteSpace(uri.Host) || !string.IsNullOrEmpty(uri.UserInfo))
+                    throw new InvalidOperationException("URL HTTPS-проверки некорректен.");
+
+                var probeSettings = settings.Clone();
+                probeSettings.PingTestUrl = uri.AbsoluteUri;
+                probeSettings.PingMethod = "proxy_get";
+                probeSettings.PingMode = "default";
+                probeSettings.PingTimeoutSeconds = 4;
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                var elapsed = await ProbeCurrentTunnelHttpAsync(probeSettings, timeout.Token);
+                return (elapsed, uri.Host);
+            }
+            catch (Exception ex) { lastError = ex; }
+        }
+        throw new InvalidOperationException(lastError?.Message ?? "Нет HTTPS-ответа через VPN.");
     }
 
     private async Task ExportSelectedConfigAsync()
@@ -3640,11 +4502,19 @@ public sealed partial class MainWindow : Window
             FileTypeFilter = [new FilePickerFileType("Tornex Backup") { Patterns = ["*.nxb"] }]
         });
         if (files.Count == 0) return;
+        await ImportBackupFromPathAsync(files[0].Path.LocalPath);
+    }
+
+    private async Task ImportBackupFromPathAsync(string path)
+    {
+        var info = new FileInfo(path);
+        if (info.Length is < 60 or > 4 * 1024 * 1024 + 128)
+            throw new InvalidDataException("Размер резервной копии .nxb недопустим.");
         var password = await PromptAsync("Пароль резервной копии", "Введите пароль .nxb", secret: true);
         if (password is null) return;
         try
         {
-            await _store.ImportBackupAsync(files[0].Path.LocalPath, password);
+            await _store.ImportBackupAsync(path, password);
             var restored = await _store.LoadAsync();
             _snapshot.Nodes = restored.Nodes; _snapshot.Subscriptions = restored.Subscriptions;
             _snapshot.Settings = restored.Settings; _snapshot.SelectedNodeId = restored.SelectedNodeId;
@@ -3842,6 +4712,23 @@ public sealed partial class MainWindow : Window
         await ShowOverlayAsync(stack, 520, 460);
     }
 
+    private async Task<bool> ConfirmAsync(string title, string message, string confirmLabel = "Подтвердить")
+    {
+        var stack = new StackPanel { Spacing = 14 };
+        stack.Children.Add(Nx.Label(title, 20, Nx.Text, FontWeight.Bold, wrap: true));
+        stack.Children.Add(Nx.Label(message, 12, Nx.Muted, wrap: true));
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8
+        };
+        buttons.Children.Add(ActionButton("Отмена", () => CloseInWindowOverlay(false), false, compact: true));
+        buttons.Children.Add(ActionButton(confirmLabel, () => CloseInWindowOverlay(true), true, compact: true));
+        stack.Children.Add(buttons);
+        return await ShowOverlayAsync(stack, 520, 320) is true;
+    }
+
     private async Task AddConnectionDialogAsync()
     {
         var input = new TextBox
@@ -3904,11 +4791,55 @@ public sealed partial class MainWindow : Window
                 Padding = new Thickness(12),
                 Child = new Avalonia.Controls.Image { Source = bitmap, Width = 260, Height = 260, Stretch = Avalonia.Media.Stretch.Uniform }
             });
-            stack.Children.Add(Nx.Label("QR содержит конфигурацию сервера. Не показывайте его посторонним.", 11, Nx.Muted, wrap: true));
+            stack.Children.Add(Nx.Label("QR содержит конфигурацию сервера и секретные данные профиля. Не публикуйте его и храните безопасно.", 11, Nx.Muted, wrap: true));
+            stack.Children.Add(ActionButton("Сохранить PNG", () => SaveNodeQrPngAsync(node), false));
             stack.Children.Add(ActionButton("Готово", () => CloseInWindowOverlay(true), true));
-            await ShowOverlayAsync(stack, 400, 460);
+            await ShowOverlayAsync(stack, 400, 500);
         }
         catch (Exception ex) { await ShowMessageAsync("QR-код", ex.Message); }
+    }
+
+    private async Task SaveNodeQrPngAsync(NodeProfile node)
+    {
+        try
+        {
+            var safeName = string.Join("_", node.Name.Split(Path.GetInvalidFileNameChars(), StringSplitOptions.RemoveEmptyEntries));
+            if (string.IsNullOrWhiteSpace(safeName)) safeName = "profile";
+            var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = "Сохранить QR-код профиля",
+                SuggestedFileName = $"Tornex-{safeName}-QR.png",
+                FileTypeChoices = [new FilePickerFileType("Изображение PNG") { Patterns = ["*.png"] }]
+            });
+            if (file is null) return;
+            var png = QrCodePngEncoder.Encode(node.RawConfig);
+            await File.WriteAllBytesAsync(file.Path.LocalPath, png);
+            await ShowMessageAsync("QR сохранён", "PNG-файл создан. Он содержит адрес сервера и секретные данные профиля — храните его безопасно.");
+        }
+        catch (Exception ex) { await ShowMessageAsync("Не удалось сохранить QR", ex.Message); }
+    }
+
+    private void OnNetworkChanged(object? sender, EventArgs e) => QueueNetworkFilterRefresh();
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) => QueueNetworkFilterRefresh();
+
+    private void QueueNetworkFilterRefresh()
+    {
+        if (!_snapshot.Settings.FilterProfilesByNetwork) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_snapshot.Settings.FilterProfilesByNetwork && _page == "servers")
+                RenderCurrentPage();
+        }, DispatcherPriority.Background);
+    }
+
+    private static bool IsValidCidr(string value, AddressFamily? requiredFamily)
+    {
+        var parts = (value ?? string.Empty).Trim().Split('/', StringSplitOptions.TrimEntries);
+        if (parts.Length is < 1 or > 2 || !IPAddress.TryParse(parts[0], out var address)) return false;
+        if (requiredFamily is { } family && (address.AddressFamily != family || parts.Length != 2)) return false;
+        var maximum = address.AddressFamily == AddressFamily.InterNetwork ? 32 : 128;
+        return parts.Length == 1 || (int.TryParse(parts[1], out var prefix) && prefix >= 0 && prefix <= maximum);
     }
 
     private static string? CurrentNetworkProfileType()
@@ -3954,10 +4885,12 @@ public sealed partial class MainWindow : Window
             var wasRunning = _engineStatus.State == TunnelState.Running;
             var isRunning = status.State == TunnelState.Running;
             _engineStatus = status;
+            if (!isRunning) _lastTrafficSample = null;
             UpdateDisplayAwakeRequest();
             if (!wasRunning && isRunning) await BeginHistorySessionAsync();
             else if (wasRunning && !isRunning) await EndHistorySessionAsync(status.Message);
             UpdateGlobalStatus();
+            UpdateTrayMenu();
             RenderCurrentPage();
         });
     }
@@ -3969,13 +4902,14 @@ public sealed partial class MainWindow : Window
         var color = _engineStatus.State switch
         {
             TunnelState.Running => Green,
-            TunnelState.Starting or TunnelState.Reconnecting => Amber,
+            TunnelState.Paused or TunnelState.Starting or TunnelState.Reconnecting => Amber,
             TunnelState.Failed => Red,
             _ => Muted
         };
         _globalStatus.Text = _engineStatus.State switch
         {
             TunnelState.Running => "●  ONLINE",
+            TunnelState.Paused => "Ⅱ  PAUSED",
             TunnelState.Starting => "◌  CONNECTING",
             TunnelState.Reconnecting => "◌  RECONNECTING",
             TunnelState.Failed => "●  ERROR",

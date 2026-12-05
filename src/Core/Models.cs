@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Serialization;
+using System.Text.Json.Serialization;
 using System.Text.Json.Nodes;
 
 namespace TornexVPN.Desktop.Core;
@@ -86,6 +86,10 @@ public sealed class AppSettings
     public List<string> BlockedDomains { get; set; } = [];
     public bool AutoReconnect { get; set; } = true;
     public bool BypassLan { get; set; } = true;
+    /// <summary>Windows WFP outbound kill switch (dynamic session, removed automatically when Tornex exits).</summary>
+    public bool KillSwitchEnabled { get; set; }
+    /// <summary>Desktop equivalent of Android VPN foreground service remaining alive when its activity closes.</summary>
+    public bool MinimizeToTray { get; set; } = true;
     public bool AutoRefreshSubscriptions { get; set; }
     public bool AutoPingServers { get; set; }
     public string ServerSortOrder { get; set; } = "default";
@@ -197,6 +201,7 @@ public enum TunnelState
     Disconnected,
     Starting,
     Running,
+    Paused,
     Reconnecting,
     Failed
 }

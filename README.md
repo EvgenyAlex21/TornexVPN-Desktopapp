@@ -75,7 +75,7 @@ publish\win-x64\TornexVPN.exe
 
 | Android-часть | Windows-реализация | Отличие платформы |
 |---|---|---|
-| Jetpack Compose / Material 3 | WPF + C# / .NET 10 | Отдельный desktop UI, масштабирование под окно и клавиатуру/мышь |
+| Jetpack Compose / Material 3 | Avalonia + C# / .NET 10 | Отдельный desktop UI, масштабирование под окно и клавиатуру/мышь |
 | `VpnService` + libbox bridge | sing-box Windows x64 process + TUN inbound | Системный TUN и маршруты настраивает Windows-ядро; Android VPN API не используется |
 | sing-box/libbox 1.14.6 | sing-box 1.14.6 `windows-amd64` | Версия ядра закреплена, архив проверяется по SHA-256 |
 | Android Keystore + AES-256-GCM vault | Windows DPAPI для локальной базы | Локальный vault привязан к текущей учётной записи Windows |
@@ -86,8 +86,8 @@ publish\win-x64\TornexVPN.exe
 ## Архитектура
 
 ```text
-src/TornexVPN.Desktop/
-├── MainWindow.xaml(.cs)      # UI и сценарии пользователя
+src/
+├── MainWindow.axaml(.cs)      # UI и сценарии пользователя
 ├── Data/                    # модели и DPAPI-хранилище
 ├── Core/                    # разбор URI/WireGuard и sing-box JSON builder
 ├── Services/                # sing-box installer, process runtime, subscriptions, system proxy

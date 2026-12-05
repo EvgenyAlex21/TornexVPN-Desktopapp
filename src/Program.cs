@@ -1,5 +1,11 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.IO.Pipes;
+using System.Text;
+using System.Text.Json;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Collections.Concurrent;
 using Avalonia;
 using TornexVPN.Desktop.Core;
 
@@ -7,6 +13,41 @@ namespace TornexVPN.Desktop;
 
 internal static class Program
 {
+    public static IReadOnlyList<string> StartupArguments { get; private set; } = Array.Empty<string>();
+    private static readonly object ActivationGate = new();
+    private static readonly ConcurrentQueue<IReadOnlyList<string>> PendingPipeActivations = new();
+    private static Action<IReadOnlyList<string>>? _activationReceived;
+    public static event Action<IReadOnlyList<string>>? ActivationReceived
+    {
+        add
+        {
+            if (value is null) return;
+            List<IReadOnlyList<string>> pending = [];
+            lock (ActivationGate)
+            {
+                _activationReceived += value;
+                while (PendingPipeActivations.TryDequeue(out var activation)) pending.Add(activation);
+            }
+            foreach (var activation in pending) value(activation);
+        }
+        remove { lock (ActivationGate) _activationReceived -= value; }
+    }
+    private static readonly string PipeName = CreatePipeName();
+    private static readonly string InstanceMutexName = OperatingSystem.IsWindows()
+        ? @"Local\TornexVPN.Desktop.SingleInstance." + PipeName[("TornexVPN.Activation.".Length)..]
+        : "TornexVPN.Desktop.SingleInstance." + PipeName[("TornexVPN.Activation.".Length)..];
+
+    private static string CreatePipeName()
+    {
+        var identity = OperatingSystem.IsWindows()
+            ? WindowsIdentity.GetCurrent().User?.Value ?? Environment.UserName
+            : Environment.UserName;
+        var session = OperatingSystem.IsWindows() ? Process.GetCurrentProcess().SessionId : 0;
+        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity + ":" + session)));
+        return "TornexVPN.Activation." + digest[..20];
+    }
+    private static CancellationTokenSource? _pipeCancellation;
+
     [STAThread]
     public static void Main(string[] args)
     {
@@ -26,8 +67,17 @@ internal static class Program
             }
         }
 
+        StartupArguments = args.Where(argument => !argument.Equals("--background-refresh", StringComparison.OrdinalIgnoreCase)).ToArray();
+
+        using var instanceMutex = new Mutex(initiallyOwned: true, name: InstanceMutexName, out var isPrimaryInstance);
+        if (!isPrimaryInstance)
+        {
+            TryForwardActivation(StartupArguments.Count > 0 ? StartupArguments : new[] { "--show" });
+            return;
+        }
         try
         {
+            StartActivationPipe();
             AppDomain.CurrentDomain.UnhandledException += (_, e) =>
                 StartupLog.Write($"Необработанное исключение AppDomain (IsTerminating={e.IsTerminating})", e.ExceptionObject as Exception);
             TaskScheduler.UnobservedTaskException += (_, e) =>
@@ -58,6 +108,87 @@ internal static class Program
             {
                 // The log file remains available even if the message box cannot be shown.
             }
+        }
+        finally
+        {
+            try { _pipeCancellation?.Cancel(); } catch { }
+            try { instanceMutex.ReleaseMutex(); } catch (ApplicationException) { }
+        }
+    }
+
+    private static void StartActivationPipe()
+    {
+        _pipeCancellation = new CancellationTokenSource();
+        var token = _pipeCancellation.Token;
+        _ = Task.Run(async () =>
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    await using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.In, 1,
+                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    await pipe.WaitForConnectionAsync(token);
+                    using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
+                    var line = await reader.ReadLineAsync(token);
+                    if (string.IsNullOrWhiteSpace(line) || line.Length > 2_500_000) continue;
+                    var values = JsonSerializer.Deserialize<string[]>(line);
+                    if (values is { Length: > 0 and <= 16 }) PublishActivation(values);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+                catch (Exception ex) { StartupLog.Write("Ошибка канала внешней активации", ex); await Task.Delay(250, token).ConfigureAwait(false); }
+            }
+        }, token);
+    }
+
+    private static void PublishActivation(IReadOnlyList<string> activation)
+    {
+        Action<IReadOnlyList<string>>? handlers;
+        lock (ActivationGate)
+        {
+            handlers = _activationReceived;
+            if (handlers is null)
+            {
+                PendingPipeActivations.Enqueue(activation);
+                return;
+            }
+        }
+        try { handlers(activation); }
+        catch (Exception ex) { StartupLog.Write("Обработчик внешней активации завершился ошибкой", ex); }
+    }
+
+    private static void TryForwardActivation(IReadOnlyList<string> arguments)
+    {
+        Exception? lastError = null;
+        // The mutex becomes visible just before the primary process starts listening on its
+        // named pipe. Retry the short race rather than silently dropping a browser URI.
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            try
+            {
+                using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
+                pipe.Connect(500);
+                using var writer = new StreamWriter(pipe, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true) { AutoFlush = true };
+                writer.WriteLine(JsonSerializer.Serialize(arguments));
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException or UnauthorizedAccessException)
+            {
+                lastError = ex;
+                if (attempt < 9) Thread.Sleep(150);
+            }
+        }
+
+        StartupLog.Write("Не удалось передать внешнюю команду уже запущенному Tornex", lastError);
+        if (arguments.Any(a => a.Contains("://", StringComparison.Ordinal)))
+        {
+            try
+            {
+                MessageBoxW(IntPtr.Zero,
+                    "Tornex уже запущен, но не удалось передать ему внешнюю ссылку. Откройте главное окно через значок в системном трее и повторите импорт.",
+                    "Tornex VPN", 0x00000030);
+            }
+            catch { }
         }
     }
 

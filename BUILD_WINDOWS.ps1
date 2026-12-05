@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$project = Join-Path $PSScriptRoot 'src\TornexVPN.Desktop\TornexVPN.Desktop.csproj'
+$project = Join-Path $PSScriptRoot 'src\TornexVPN.Desktop.csproj'
 $publish = Join-Path $PSScriptRoot 'publish\win-x64'
 
 $sdk = dotnet --list-sdks | Select-String '^10\.'

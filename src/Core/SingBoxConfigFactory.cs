@@ -6,5 +6,5 @@ namespace TornexVPN.Desktop.Core;
 public static class SingBoxConfigFactory
 {
     public static string Build(NodeProfile profile, AppSettings settings, BuildOptions? options = null) =>
-        SingBoxConfigBuilder.Build(profile, settings, options);
+        TornexVPN.Desktop.Core.Engine.SingBoxConfigBuilder.Build(profile, settings, options);
 }

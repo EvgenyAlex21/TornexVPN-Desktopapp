@@ -1,4 +1,4 @@
-using System.Text.Json.Nodes;
+﻿using System.Text.Json.Nodes;
 
 namespace TornexVPN.Desktop.Core;
 
@@ -54,6 +54,7 @@ public static class SettingsCodec
         L("blockedDomains", s => s.BlockedDomains, (s, v) => s.BlockedDomains = v, 200),
         B("autoReconnect", s => s.AutoReconnect, (s, v) => s.AutoReconnect = v, true),
         B("bypassLan", s => s.BypassLan, (s, v) => s.BypassLan = v, true),
+        B("windowsKillSwitchEnabled", s => s.KillSwitchEnabled, (s, v) => s.KillSwitchEnabled = v, false),
         B("autoRefreshSubscriptions", s => s.AutoRefreshSubscriptions, (s, v) => s.AutoRefreshSubscriptions = v, false),
         B("autoPingServers", s => s.AutoPingServers, (s, v) => s.AutoPingServers = v, false),
         S("serverSortOrder", s => s.ServerSortOrder, (s, v) => s.ServerSortOrder = v, "default", v => OneOf(v.Trim().ToLowerInvariant(), "default", "none", "ping", "name")),

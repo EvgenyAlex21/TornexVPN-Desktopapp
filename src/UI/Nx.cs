@@ -58,6 +58,21 @@ internal static class Nx
         PaletteChanged?.Invoke();
     }
 
+    /// <summary>Desktop analogue of Material You: use the Windows system highlight/accent color.</summary>
+    public static void ApplySystemAccent(Color accent)
+    {
+        // Avoid near-black or near-white system colors that would disappear on either theme.
+        var luminance = (0.2126 * accent.R + 0.7152 * accent.G + 0.0722 * accent.B) / 255.0;
+        if (luminance < 0.18 || luminance > 0.88) return;
+        Violet = accent;
+        // Keep the secondary hue readable and distinct while following the system accent.
+        Cyan = Color.FromRgb(
+            (byte)Math.Clamp((accent.R * 0.45) + (0x22 * 0.55), 0, 255),
+            (byte)Math.Clamp((accent.G * 0.45) + (0xD3 * 0.55), 0, 255),
+            (byte)Math.Clamp((accent.B * 0.45) + (0xEE * 0.55), 0, 255));
+        PaletteChanged?.Invoke();
+    }
+
     private static void Set(string bg, string surface, string high, string line, string text, string muted,
         string violet, string cyan, string green, string amber, string red)
     {

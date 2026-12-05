@@ -1,3 +1,4 @@
+﻿using System.Net;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -362,12 +363,13 @@ public static class SingBoxConfigBuilder
 
     private static JsonObject ApplyRoutingToCustomConfig(JsonObject config, AppSettings settings, BuildOptions options)
     {
-        var outbounds = config.Arr("outbounds");
-        J.Require(outbounds != null && outbounds.Count > 0 && outbounds.Objects().Any(x => x.Has("type")),
+        var outbounds = config.Arr("outbounds")
+            ?? throw new FormatException("Для запуска требуется sing-box JSON с массивом outbounds; Xray JSON должен пройти конвертацию в поддерживаемый формат");
+        J.Require(outbounds.Count > 0 && outbounds.Objects().Any(x => x.Has("type")),
             "Для запуска требуется sing-box JSON с массивом outbounds и полями type; Xray JSON должен пройти конвертацию в поддерживаемый формат");
 
         // Сгенерированные правила ссылаются на direct/block; в пользовательском JSON их может не быть.
-        if (!outbounds!.Objects().Any(x => x.Str("tag") == "direct")) outbounds.Add(new JsonObject().Put("type", "direct").Put("tag", "direct"));
+        if (!outbounds.Objects().Any(x => x.Str("tag") == "direct")) outbounds.Add(new JsonObject().Put("type", "direct").Put("tag", "direct"));
         if (!outbounds.Objects().Any(x => x.Str("tag") == "block")) outbounds.Add(new JsonObject().Put("type", "block").Put("tag", "block"));
 
         J.Require(config["inbounds"] is null || config["inbounds"] is JsonArray, "В custom JSON параметр inbounds должен быть массивом");
@@ -503,33 +505,47 @@ public static class SingBoxConfigBuilder
             foreach (var item in config.Arr(key).Objects())
                 if (item.Str("tag") is { Length: > 0 } t) usedTags.Add(t);
 
+        // Reserve every imported server tag before generating our bootstrap tag. DNS
+        // upstreams addressed by hostname need an explicit resolver; relying on the
+        // Windows system resolver would fail closed under WFP and could leak DNS.
         for (var index = 0; index < servers.Count; index++)
         {
             var server = servers[index] as JsonObject ?? throw new FormatException($"dns.servers[{index}] должен быть JSON-объектом");
-            var type = server.Str("type").Trim().ToLowerInvariant();
-            J.Require(type is "tls" or "https" or "quic" or "h3" or "hosts" or "fakeip" or "local",
-                $"Небезопасный или неподдерживаемый DNS-тип '{type}' в custom JSON. Разрешены DoT/DoH/DoQ/DoH3, hosts, local и fakeip");
             var tag = server.Str("tag").Trim();
-            if (tag.Length == 0) { tag = UniqueTag($"tornex-imported-dns-{index}", usedTags); server.Put("tag", tag); }
+            if (tag.Length == 0)
+            {
+                tag = UniqueTag($"tornex-imported-dns-{index}", usedTags);
+                server.Put("tag", tag);
+            }
             else J.Require(usedTags.Add(tag), $"Повторяющийся DNS tag '{tag}' в custom JSON");
-            if (type is "tls" or "https" or "quic" or "h3")
+        }
+        var bootstrapTag = UniqueTag("tornex-bootstrap-dot", usedTags);
+        for (var index = 0; index < servers.Count; index++)
+        {
+            var server = (JsonObject)servers[index]!;
+            var type = server.Str("type").Trim().ToLowerInvariant();
+            J.Require(type is "udp" or "tcp" or "tls" or "https" or "quic" or "h3" or "hosts" or "fakeip" or "local",
+                $"Неподдерживаемый DNS-тип '{type}' в custom JSON. Разрешены UDP/TCP, DoT/DoH/DoQ/DoH3, hosts, local и fakeip");
+            var tag = server.Str("tag").Trim();
+            if (type is "udp" or "tcp" or "tls" or "https" or "quic" or "h3")
             {
                 var host = server.Str("server").Trim();
                 J.Require(host.Length > 0, $"У внешнего DNS-сервера '{tag}' отсутствует server");
-                J.Require(server["tls"] is null || server["tls"] is JsonObject, $"Параметр tls у DNS-сервера '{tag}' должен быть JSON-объектом");
-                var tls = server.Obj("tls") ?? new JsonObject();
-                J.Require(!tls.Bool("insecure"), $"DNS '{tag}' отключает проверку TLS-сертификата; небезопасная конфигурация отклонена");
-                tls.Put("enabled", true).Put("insecure", false);
-                if (tls.Str("server_name").Trim().Length == 0)
+                if (!IPAddress.TryParse(host, out _) && !server.Has("domain_resolver"))
+                    server.Put("domain_resolver", bootstrapTag);
+                if (type is "tls" or "https" or "quic" or "h3")
                 {
-                    J.Require(IpLiteral.TryParse(host) == null, $"Для DNS '{tag}' с IP-адресом требуется tls.server_name");
-                    tls.Put("server_name", host);
+                    J.Require(server["tls"] is null || server["tls"] is JsonObject, $"Параметр tls у DNS-сервера '{tag}' должен быть JSON-объектом");
+                    var tls = server.Obj("tls") ?? new JsonObject();
+                    J.Require(!tls.Bool("insecure"), $"DNS '{tag}' отключает проверку TLS-сертификата; небезопасная конфигурация отклонена");
+                    tls.Put("enabled", true).Put("insecure", false);
+                    if (tls.Str("server_name").Trim().Length == 0) tls.Put("server_name", host);
+                    server.Put("tls", tls);
                 }
-                server.Put("tls", tls).Put("detour", finalTag);
+                server.Put("detour", finalTag);
             }
         }
 
-        var bootstrapTag = UniqueTag("tornex-bootstrap-dot", usedTags);
         servers.Add(BootstrapDnsServer(settings, bootstrapTag));
 
         if (settings.UseImportedJsonDns)

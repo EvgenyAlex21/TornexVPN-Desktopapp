@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $windowsRoot = $PSScriptRoot
-$project = Join-Path $windowsRoot 'src/TornexVPN.Desktop/TornexVPN.Desktop.csproj'
+$project = Join-Path $windowsRoot 'src/TornexVPN.Desktop.csproj'
 $output = Join-Path $windowsRoot "artifacts/$RuntimeIdentifier"
 
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
@@ -23,7 +23,7 @@ if (-not $SkipCoreDownload) {
     & (Join-Path $windowsRoot 'tools/Get-SingBox.ps1')
 }
 
-if (-not (Test-Path (Join-Path $windowsRoot 'src/TornexVPN.Desktop/runtime/sing-box.exe'))) {
+if (-not (Test-Path (Join-Path $windowsRoot 'src/runtime/sing-box.exe'))) {
     throw 'Не найден runtime/sing-box.exe. Уберите -SkipCoreDownload или установите ядро вручную.'
 }
 

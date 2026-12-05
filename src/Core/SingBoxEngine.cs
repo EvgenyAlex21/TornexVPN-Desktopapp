@@ -12,6 +12,7 @@ namespace TornexVPN.Desktop.Core;
 public sealed class SingBoxEngine : IAsyncDisposable
 {
     private readonly string _dataDirectory;
+    private readonly WfpKillSwitchService _killSwitch = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private Process? _process;
@@ -20,6 +21,14 @@ public sealed class SingBoxEngine : IAsyncDisposable
     private volatile bool _stopping;
     private volatile bool _disposed;
     private int _reconnectLoopRunning;
+    private static readonly TimeSpan[] ReconnectDelays =
+    [
+        TimeSpan.FromSeconds(1),
+        TimeSpan.FromSeconds(2),
+        TimeSpan.FromSeconds(4),
+        TimeSpan.FromSeconds(8),
+        TimeSpan.FromSeconds(16)
+    ];
     private readonly StringBuilder _recentLog = new();
 
     public event Action<EngineStatus>? StatusChanged;
@@ -27,6 +36,39 @@ public sealed class SingBoxEngine : IAsyncDisposable
     public EngineStatus Status { get; private set; } = EngineStatus.Offline;
     /// <summary>Монитор трафика (Clash API ядра) — доступен, пока ядро запущено.</summary>
     public TrafficMonitor? Traffic { get; private set; }
+    public bool KillSwitchIsActive => _killSwitch.IsActive;
+
+    /// <summary>Changes WFP protection without changing the state of the VPN core.</summary>
+    public Task<IAsyncDisposable> AllowTemporaryProbeEndpointsAsync(NodeProfile profile, AppSettings settings, CancellationToken cancellationToken = default) =>
+        _killSwitch.AllowTemporaryProfileEndpointsAsync(profile, settings, cancellationToken);
+
+    public async Task SetKillSwitchEnabledAsync(bool enabled, NodeProfile? profile, AppSettings settings, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (enabled)
+            {
+                var wasActive = _killSwitch.IsActive;
+                try
+                {
+                    await _killSwitch.EnableOrUpdateAsync(profile, settings, cancellationToken).ConfigureAwait(false);
+                    if (_process is { HasExited: false })
+                        await _killSwitch.WaitForTunInterfaceAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    if (!wasActive) await _killSwitch.DisableAsync(CancellationToken.None).ConfigureAwait(false);
+                    throw;
+                }
+            }
+            else
+            {
+                await _killSwitch.DisableAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally { _gate.Release(); }
+    }
 
     private static int FindFreePort()
     {
@@ -65,6 +107,9 @@ public sealed class SingBoxEngine : IAsyncDisposable
             if (check.ExitCode != 0)
                 throw new InvalidOperationException("sing-box отклонил конфигурацию: " + ShortOutput(check.Output));
 
+            if (settings.KillSwitchEnabled)
+                await _killSwitch.EnableOrUpdateAsync(profile, settings, cancellationToken).ConfigureAwait(false);
+
             await StopInternalAsync();
             _stopping = false;
             var startInfo = new ProcessStartInfo
@@ -87,6 +132,7 @@ public sealed class SingBoxEngine : IAsyncDisposable
                 if (_stopping || _disposed) return;
                 var exitCode = TryGetExitCode(process);
                 SetStatus(new EngineStatus(TunnelState.Failed, $"sing-box завершился (код {exitCode}). Откройте журнал диагностики."));
+                if (_killSwitch.IsActive) _ = _killSwitch.RemoveTunInterfacePermitAsync();
                 if (_activeSettings?.AutoReconnect == true && _activeProfile is not null)
                     _ = RunReconnectLoopAsync(_activeProfile, _activeSettings);
             };
@@ -106,6 +152,8 @@ public sealed class SingBoxEngine : IAsyncDisposable
             await Task.Delay(1200, cancellationToken);
             if (process.HasExited)
                 throw new InvalidOperationException("sing-box завершился при запуске. " + ShortOutput(ReadRecentLog()));
+            if (settings.KillSwitchEnabled)
+                await _killSwitch.WaitForTunInterfaceAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
             SetStatus(new EngineStatus(TunnelState.Running, "Ядро запущено; проверяем доступность интернета", DateTimeOffset.UtcNow));
             _ = VerifyTrafficAsync(cancellationToken);
         }
@@ -119,6 +167,48 @@ public sealed class SingBoxEngine : IAsyncDisposable
         finally { _gate.Release(); }
     }
 
+    /// <summary>
+    /// Pauses the active VPN like Android's foreground-service notification action.
+    /// The selected profile/settings remain in memory, the sing-box process and TUN are stopped,
+    /// and an enabled WFP Kill Switch remains in force (the TUN permit is removed).
+    /// </summary>
+    public async Task PauseAsync(CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (Status.State == TunnelState.Paused) return;
+            if (Status.State != TunnelState.Running || _activeProfile is null || _activeSettings is null)
+                throw new InvalidOperationException("Приостановить можно только активное VPN-подключение.");
+
+            _stopping = true;
+            await StopInternalAsync().ConfigureAwait(false);
+            Traffic?.Dispose();
+            Traffic = null;
+            SetStatus(new EngineStatus(TunnelState.Paused, "VPN приостановлен. Выберите «Возобновить», чтобы восстановить туннель."));
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Recreates sing-box/TUN using the profile retained by PauseAsync.</summary>
+    public async Task ResumeAsync(CancellationToken cancellationToken = default)
+    {
+        NodeProfile? profile;
+        AppSettings? settings;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (Status.State != TunnelState.Paused) return;
+            profile = _activeProfile;
+            settings = _activeSettings;
+            if (profile is null || settings is null)
+                throw new InvalidOperationException("Нет сохранённого профиля для возобновления VPN.");
+        }
+        finally { _gate.Release(); }
+
+        await ConnectAsync(profile, settings, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken);
@@ -127,6 +217,7 @@ public sealed class SingBoxEngine : IAsyncDisposable
             _activeProfile = null;
             _activeSettings = null;
             await StopInternalAsync();
+            if (_killSwitch.IsActive) await _killSwitch.ClearProfileEndpointPermitsAsync(cancellationToken).ConfigureAwait(false);
             SetStatus(EngineStatus.Offline);
         }
         finally { _gate.Release(); }
@@ -137,14 +228,18 @@ public sealed class SingBoxEngine : IAsyncDisposable
         if (Interlocked.CompareExchange(ref _reconnectLoopRunning, 1, 0) != 0) return;
         try
         {
-            var attempt = 0;
-            while (!_disposed && settings.AutoReconnect && !_lifetime.IsCancellationRequested)
+            for (var attempt = 1; attempt <= ReconnectDelays.Length; attempt++)
             {
-                if (_stopping || _activeProfile?.Id != profile.Id) return;
-                attempt++;
-                var waitSeconds = Math.Min(30, 1 << Math.Min(attempt, 5));
-                SetStatus(new EngineStatus(TunnelState.Reconnecting, $"Связь потеряна. Повторная попытка {attempt} через {waitSeconds} с…"));
-                await Task.Delay(TimeSpan.FromSeconds(waitSeconds), _lifetime.Token);
+                if (_disposed || !settings.AutoReconnect || _lifetime.IsCancellationRequested ||
+                    _stopping || _activeProfile?.Id != profile.Id)
+                    return;
+
+                var delay = ReconnectDelays[attempt - 1];
+                SetStatus(new EngineStatus(
+                    TunnelState.Reconnecting,
+                    $"Связь потеряна. Повторная попытка {attempt}/{ReconnectDelays.Length} через {(int)delay.TotalSeconds} с…"));
+                await Task.Delay(delay, _lifetime.Token);
+
                 if (_stopping || _disposed || _activeProfile?.Id != profile.Id) return;
 
                 try
@@ -158,7 +253,16 @@ public sealed class SingBoxEngine : IAsyncDisposable
                 catch (Exception ex)
                 {
                     if (!_disposed && _activeProfile?.Id == profile.Id) _stopping = false;
-                    SetStatus(new EngineStatus(TunnelState.Reconnecting, $"Повторное подключение не удалось: {ex.Message}"));
+                    if (attempt == ReconnectDelays.Length)
+                    {
+                        SetStatus(new EngineStatus(
+                            TunnelState.Failed,
+                            $"Не удалось восстановить VPN после {ReconnectDelays.Length} попыток: {ex.Message}"));
+                        return;
+                    }
+                    SetStatus(new EngineStatus(
+                        TunnelState.Reconnecting,
+                        $"Попытка {attempt}/{ReconnectDelays.Length} не удалась: {ex.Message}"));
                     continue;
                 }
 
@@ -167,8 +271,13 @@ public sealed class SingBoxEngine : IAsyncDisposable
                 try { await process.WaitForExitAsync(_lifetime.Token); }
                 catch (OperationCanceledException) { return; }
                 catch (ObjectDisposedException) when (_stopping || _disposed) { return; }
-                if (_stopping || _disposed) return;
+                if (_stopping || _disposed || _activeProfile?.Id != profile.Id) return;
             }
+
+            if (!_disposed && !_stopping && _activeProfile?.Id == profile.Id)
+                SetStatus(new EngineStatus(
+                    TunnelState.Failed,
+                    $"Автоматическое восстановление остановлено: исчерпаны {ReconnectDelays.Length} попыток."));
         }
         catch (OperationCanceledException) { }
         finally { Interlocked.Exchange(ref _reconnectLoopRunning, 0); }
@@ -199,17 +308,21 @@ public sealed class SingBoxEngine : IAsyncDisposable
         var process = _process;
         _process = null;
         _stopping = true;
-        if (process is null) return;
-        try
+        if (process is not null)
         {
-            if (!process.HasExited)
+            try
             {
-                process.Kill(entireProcessTree: true);
-                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                }
             }
+            catch { }
+            finally { process.Dispose(); }
         }
-        catch { }
-        finally { process.Dispose(); }
+        if (_killSwitch.IsActive)
+            await _killSwitch.RemoveTunInterfacePermitAsync().ConfigureAwait(false);
     }
 
     private async Task<(int ExitCode, string Output)> RunOneShotAsync(string command, IReadOnlyList<string> args, CancellationToken ct)
@@ -259,7 +372,11 @@ public sealed class SingBoxEngine : IAsyncDisposable
         _activeSettings = null;
         _lifetime.Cancel();
         await _gate.WaitAsync();
-        try { await StopInternalAsync(); }
-        finally { _gate.Release(); _gate.Dispose(); _lifetime.Dispose(); }
+        try
+        {
+            await StopInternalAsync();
+            await _killSwitch.DisableAsync();
+        }
+        finally { _gate.Release(); _gate.Dispose(); _lifetime.Dispose(); _killSwitch.Dispose(); }
     }
 }

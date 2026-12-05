@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using System.Text.Json.Nodes;
 using TornexVPN.Desktop.Core.Engine;
 
@@ -23,7 +23,7 @@ public static class ProfileImporter
         var firstLine = text.Split('\n').Select(x => x.Trim()).FirstOrDefault(x => x.Length > 0 && !x.StartsWith('#') && !x.StartsWith(';'));
         if (string.Equals(firstLine, "[Interface]", StringComparison.OrdinalIgnoreCase))
         {
-            var wireGuard = WireGuardConfig.Parse(text);
+            var wireGuard = WireGuardConfigParser.Parse(text);
             var peer = wireGuard.Peers[0];
             return [new NodeProfile { Name = $"WireGuard · {peer.EndpointHost}", Protocol = "WireGuard", Host = peer.EndpointHost, Port = peer.EndpointPort, RawConfig = text }];
         }
@@ -78,14 +78,20 @@ public static class ProfileImporter
     {
         if (XrayConfigConverter.IsXray(source))
         {
-            XrayConfigConverter.Convert(source);
-            return source;
+            var converted = XrayConfigConverter.Convert(source);
+            var normalized = JsonNode.Parse(converted.RawConfig) as JsonObject
+                ?? throw new FormatException("Не удалось нормализовать Xray JSON в формат sing-box.");
+            normalized["remarks"] = converted.Name;
+            return normalized;
         }
         if (source.Has("protocol") && source.Has("settings"))
         {
             var wrapped = new JsonObject().Put("outbounds", new JsonArray { source.DeepClone() });
-            XrayConfigConverter.Convert(wrapped);
-            return wrapped;
+            var converted = XrayConfigConverter.Convert(wrapped);
+            var normalized = JsonNode.Parse(converted.RawConfig) as JsonObject
+                ?? throw new FormatException("Не удалось нормализовать Xray outbound в формат sing-box.");
+            normalized["remarks"] = converted.Name;
+            return normalized;
         }
         if (source.Has("type") && source.Has("server"))
         {
@@ -136,7 +142,12 @@ public static class ProfileImporter
             host = peer?.Str("address") ?? "";
             port = peer?.Int("port") ?? 0;
         }
-        var raw = json.ToJsonString();
+        // remarks/name are UI metadata, not sing-box schema properties. They are used
+        // to label the profile but must not be sent to sing-box as unknown root fields.
+        var rawConfig = (JsonObject)json.DeepClone();
+        rawConfig.Remove("remarks");
+        rawConfig.Remove("name");
+        var raw = rawConfig.ToJsonString();
         if (Encoding.UTF8.GetByteCount(raw) > 1_048_576) throw new FormatException("Одна JSON-конфигурация превышает 1 МиБ");
         return new NodeProfile
         {

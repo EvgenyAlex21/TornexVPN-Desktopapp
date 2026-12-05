@@ -65,10 +65,11 @@ internal sealed class NxHome
     public NxHome(HomeContext ctx) => _ctx = ctx;
 
     private bool Connected => _ctx.Status.State == TunnelState.Running;
+    private bool Paused => _ctx.Status.State == TunnelState.Paused;
     private bool Starting => _ctx.Status.State is TunnelState.Starting or TunnelState.Reconnecting;
     private bool Failed => _ctx.Status.State == TunnelState.Failed;
 
-    public Color Accent => Connected ? Nx.Green : Starting ? Nx.Amber : Failed ? Nx.Red : Nx.Violet;
+    public Color Accent => Connected ? Nx.Green : Starting || Paused ? Nx.Amber : Failed ? Nx.Red : Nx.Violet;
 
     /// <summary>Вызывается раз в секунду из окна: обновляет таймер подключения и память без пересборки.</summary>
     public void Tick()
@@ -182,7 +183,7 @@ internal sealed class NxHome
         ((Control)logo.Child!).HorizontalAlignment = HorizontalAlignment.Center;
         ((Control)logo.Child!).VerticalAlignment = VerticalAlignment.Center;
 
-        var status = Connected ? "ONLINE" : Starting ? "WAIT" : Failed ? "ERROR" : "OFFLINE";
+        var status = Connected ? "ONLINE" : Paused ? "PAUSED" : Starting ? "WAIT" : Failed ? "ERROR" : "OFFLINE";
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), Margin = new Thickness(20, 6) };
         var title = Nx.Label("Tornex", 20, Nx.Text, FontWeight.Bold);
         title.Margin = new Thickness(10, 0, 0, 0);
@@ -212,19 +213,20 @@ internal sealed class NxHome
             panel.Children.Add(_duration);
         }
 
-        var power = new PowerButton(Connected, Starting, Failed, compact, _lastAccent);
+        var power = new PowerButton(Connected, Starting, Failed, compact, _lastAccent, Paused);
         _lastAccent = power.CurrentAccent;
         power.Clicked += _ctx.OnConnect;
         panel.Children.Add(power);
 
         var title = Nx.Label(
-            Connected ? "Подключено" : Starting ? "Подключение…" : Failed ? "Не удалось подключиться" : "Не подключено",
+            Connected ? "Подключено" : Paused ? "Приостановлено" : Starting ? "Подключение…" : Failed ? "Не удалось подключиться" : "Не подключено",
             compact ? 20 : 24, Nx.Text, FontWeight.Bold);
         title.HorizontalAlignment = HorizontalAlignment.Center;
         panel.Children.Add(title);
 
         var sub = Nx.Label(
             Connected ? "Системный туннель создан"
+            : Paused ? "VPN остановлен временно. Нажмите, чтобы возобновить."
             : Starting ? "Запускаем ядро sing-box"
             : Failed ? "Нажмите кнопку, чтобы повторить"
             : !hasSelectedServer && hasServers ? "Выберите сервер во вкладке «Серверы»"

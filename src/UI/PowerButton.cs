@@ -13,6 +13,7 @@ namespace TornexVPN.Desktop.UI;
 /// </summary>
 internal sealed class PowerButton : Control
 {
+    private bool _pointerArmed;
     private static readonly Geometry PowerIcon = Geometry.Parse(Nx.Icons.PowerSettingsNew);
 
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
@@ -24,13 +25,14 @@ internal sealed class PowerButton : Control
     public bool Connected { get; }
     public bool Starting { get; }
     public bool Failed { get; }
+    public bool Paused { get; }
     public bool Compact { get; }
     public event Action? Clicked;
 
-    public PowerButton(bool connected, bool starting, bool failed, bool compact, Color? previousAccent = null)
+    public PowerButton(bool connected, bool starting, bool failed, bool compact, Color? previousAccent = null, bool paused = false)
     {
-        Connected = connected; Starting = starting; Failed = failed; Compact = compact;
-        _target = connected ? Nx.Green : starting ? Nx.Amber : failed ? Nx.Red : Nx.Violet;
+        Connected = connected; Starting = starting; Failed = failed; Compact = compact; Paused = paused;
+        _target = connected ? Nx.Green : starting || paused ? Nx.Amber : failed ? Nx.Red : Nx.Violet;
         _accent = previousAccent ?? _target;
         var size = compact ? 184 : 244;
         Width = size; Height = size;
@@ -79,11 +81,26 @@ internal sealed class PowerButton : Control
         Cursor = new Cursor(inside ? StandardCursorType.Hand : StandardCursorType.Arrow);
     }
 
+    protected override void OnPointerPressed(PointerPressedEventArgs e)
+    {
+        base.OnPointerPressed(e);
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        _pointerArmed = Distance(e.GetPosition(this), Center) <= InnerRadius;
+        if (_pointerArmed)
+        {
+            e.Pointer.Capture(this);
+            e.Handled = true;
+        }
+    }
+
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         base.OnPointerReleased(e);
-        if (e.InitialPressMouseButton != MouseButton.Left) return;
-        if (Distance(e.GetPosition(this), Center) <= InnerRadius) Clicked?.Invoke();
+        var activate = _pointerArmed && Distance(e.GetPosition(this), Center) <= InnerRadius;
+        _pointerArmed = false;
+        e.Pointer.Capture(null);
+        if (activate) Clicked?.Invoke();
+        if (activate) e.Handled = true;
     }
 
     private static double Distance(Point a, Point b) => Math.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y));
