@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.ComponentModel;
 using System.Net;
 using System.Net.Http;
@@ -1101,7 +1101,7 @@ public sealed partial class MainWindow : Window
             ForceCompact = _homeCompact,
             OnConnect = () => _ = ToggleConnectionAsync(),
             OnAutoSelect = () => _ = AutoSelectServerAsync(),
-            OnImport = () => _ = ImportFromClipboardAsync(),
+            OnImport = () => RunUiAction(AddConnectionDialogAsync, "Добавление подключения"),
             OnImportFile = () => _ = ImportFromFileAsync(),
             OnOpenServers = () => OpenServersFromHome(null, null),
             OnOpenSelectedServer = node => OpenServersFromHome(node, null),
