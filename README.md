@@ -16,6 +16,20 @@
 
 </div>
 
+
+<!-- TORNEX_PLATFORM_SWITCHER_START -->
+<div align="center">
+
+### 🌍 Tornex VPN на разных платформах
+
+[📱 Android](https://github.com/EvgenyAlex21/TornexVPN-Mobileapp) &nbsp; · &nbsp; [📺 Android TV](https://github.com/EvgenyAlex21/TornexVPN-AndroidTVapp) &nbsp; · &nbsp; **✅ 🖥️ Windows**
+
+*Один проект — три клиента. Выберите версию для своего устройства.*
+
+</div>
+<!-- TORNEX_PLATFORM_SWITCHER_END -->
+
+
 ---
 
 ## Содержание
@@ -246,6 +260,13 @@ Windows-клиент отличается от Android-клиента из-за 
 - **Android-клиент Tornex VPN:** [EvgenyAlex21/TornexVPN-Mobileapp](https://github.com/EvgenyAlex21/TornexVPN-Mobileapp)
 - **Avalonia UI:** [Avalonia](https://github.com/AvaloniaUI/Avalonia)
 - **Сетевое ядро:** [SagerNet/sing-box](https://github.com/SagerNet/sing-box)
+
+## 🌐 Другие версии Tornex VPN
+
+Tornex — проект с отдельными клиентами для разных устройств:
+
+- 📱 **[Tornex VPN для Android](https://github.com/EvgenyAlex21/TornexVPN-Mobileapp)** — мобильная версия.
+- 📺 **[Tornex VPN for Android TV](https://github.com/EvgenyAlex21/TornexVPN-AndroidTVapp)** — версия для телевизоров и TV-приставок.
 
 ## Лицензии
 
