@@ -44,6 +44,8 @@ public sealed partial class MainWindow : Window
     private TrafficHistorySnapshot _historySnapshot = new();
     private bool _clockTickBusy;
     private bool _scheduleCheckBusy;
+    private string? _subscriptionExpiryScheduleFingerprint;
+    private int _expiryNotificationCheckRunning;
     private DateTimeOffset _lastAutoRefreshCheckUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastHistorySampleUtc = DateTimeOffset.MinValue;
     private long _lastTrafficReceivedBytes, _lastTrafficSentBytes;
@@ -277,6 +279,7 @@ public sealed partial class MainWindow : Window
         UpdateTrayMenu();
         RenderCurrentPage();
         ShowToast("Настройки и состояние интерфейса восстановлены");
+        CheckSubscriptionExpiryNotifications();
     }
 
     /// <summary>Keep the window visible and show a useful message if startup loading fails.</summary>
@@ -4209,8 +4212,47 @@ public sealed partial class MainWindow : Window
 
     private async Task RunScheduledRefreshSafelyAsync()
     {
-        try { await CheckScheduledSubscriptionsAsync(); }
-        catch (Exception ex) { StartupLog.Write("Ошибка планировщика подписок", ex); }
+        try
+        {
+            CheckSubscriptionExpiryNotifications();
+            await CheckScheduledSubscriptionsAsync();
+        }
+        catch (Exception ex) { StartupLog.Write("Ошибка фоновой проверки подписок и их срока действия", ex); }
+    }
+
+    private void CheckSubscriptionExpiryNotifications()
+    {
+        if (!_snapshotLoaded || !OperatingSystem.IsWindows() ||
+            Interlocked.Exchange(ref _expiryNotificationCheckRunning, 1) != 0)
+            return;
+
+        var subscriptions = _snapshot.Subscriptions.Select(subscription => new SubscriptionProfile
+        {
+            Id = subscription.Id,
+            Name = subscription.Name,
+            Enabled = subscription.Enabled,
+            Usage = subscription.Usage is null
+                ? null
+                : new SubscriptionUsage { ExpiresAtEpochSeconds = subscription.Usage.ExpiresAtEpochSeconds }
+        }).ToList();
+        var dataDirectory = _store.DataDirectory;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                WindowsSubscriptionExpiryNotificationService.CheckAndNotify(
+                    subscriptions, dataDirectory);
+            }
+            catch (Exception ex)
+            {
+                StartupLog.Write("Не удалось проверить сроки действия подписок", ex);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _expiryNotificationCheckRunning, 0);
+            }
+        });
     }
 
     private async Task CheckScheduledSubscriptionsAsync()
@@ -5294,7 +5336,25 @@ public sealed partial class MainWindow : Window
     private async Task SaveSnapshotAsync()
     {
         if (!_snapshotLoaded) return;
-        try { await _store.SaveAsync(_snapshot); }
+        try
+        {
+            await _store.SaveAsync(_snapshot);
+            var fingerprint = string.Join("|", _snapshot.Subscriptions
+                .OrderBy(x => x.Id, StringComparer.Ordinal)
+                .Select(x => $"{x.Id}:{x.Enabled}:{x.Usage?.ExpiresAtEpochSeconds ?? 0L}"));
+            if (!string.Equals(fingerprint, _subscriptionExpiryScheduleFingerprint, StringComparison.Ordinal))
+            {
+                try
+                {
+                    await WindowsSubscriptionTaskScheduler.SyncAsync(_snapshot);
+                    _subscriptionExpiryScheduleFingerprint = fingerprint;
+                }
+                catch (Exception schedulerException)
+                {
+                    StartupLog.Write("Не удалось обновить задачу Windows для проверки срока подписок", schedulerException);
+                }
+            }
+        }
         catch (Exception ex)
         {
             _messageLine.Text = "Не удалось сохранить данные: " + ex.Message;

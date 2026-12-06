@@ -15,7 +15,7 @@ public static class WindowsSubscriptionTaskScheduler
     public static async Task SyncAsync(AppSnapshot snapshot, CancellationToken cancellationToken = default)
     {
         if (!OperatingSystem.IsWindows()) return;
-        var enabled = snapshot.Settings.AutoRefreshSubscriptions && snapshot.Subscriptions.Any(x => x.Enabled);
+        var enabled = snapshot.Subscriptions.Count > 0;
         if (!enabled)
         {
             var deleted = await RunSchtasksAsync(["/Delete", "/TN", TaskName, "/F"], cancellationToken);
@@ -52,7 +52,7 @@ public static class WindowsSubscriptionTaskScheduler
 
         if (result.ExitCode != 0)
             throw new InvalidOperationException("Планировщик заданий Windows не принял задачу: " + result.Output.Trim());
-        StartupLog.Write($"Фоновое обновление подписок зарегистрировано в Windows Task Scheduler (проверка каждые {CheckIntervalMinutes} минут; интервалы подписок учитываются внутри задачи).");
+        StartupLog.Write($"Фоновая проверка подписок и срока их действия зарегистрирована в Windows Task Scheduler (проверка каждые {CheckIntervalMinutes} минут).");
     }
 
     private static async Task<(int ExitCode, string Output)> RunSchtasksAsync(IReadOnlyList<string> arguments, CancellationToken cancellationToken)

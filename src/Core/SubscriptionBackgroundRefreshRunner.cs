@@ -30,17 +30,15 @@ public static class SubscriptionBackgroundRefreshRunner
                 StartupLog.Write("Фоновое обновление пропущено: Tornex открыт пользователем; обновление выполняет основной процесс.");
                 return;
             }
-            if (!NetworkInterface.GetIsNetworkAvailable())
-            {
-                StartupLog.Write("Фоновое обновление пропущено: Windows не сообщает о доступном сетевом подключении.");
-                return;
-            }
-
             var store = new SecureProfileStore();
             var snapshot = await store.LoadAsync(cancellationToken);
-            if (!snapshot.Settings.AutoRefreshSubscriptions)
+            var networkAvailable = NetworkInterface.GetIsNetworkAvailable();
+            if (!snapshot.Settings.AutoRefreshSubscriptions || !networkAvailable)
             {
-                StartupLog.Write("Фоновое обновление отключено в настройках; задача завершена.");
+                if (!networkAvailable)
+                    StartupLog.Write("Фоновая загрузка подписок пропущена: Windows не сообщает о доступном сетевом подключении.");
+                WindowsSubscriptionExpiryNotificationService.CheckAndNotify(
+                    snapshot.Subscriptions, store.DataDirectory);
                 return;
             }
 
@@ -90,6 +88,10 @@ public static class SubscriptionBackgroundRefreshRunner
                     StartupLog.Write($"Не удалось фоново обновить подписку '{subscription.Name}'. Следующая проверка будет выполнена по расписанию.", ex);
                 }
             }
+
+            var afterRefresh = await store.LoadAsync(cancellationToken);
+            WindowsSubscriptionExpiryNotificationService.CheckAndNotify(
+                afterRefresh.Subscriptions, store.DataDirectory);
         }
         finally
         {
