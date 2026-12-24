@@ -165,10 +165,10 @@ public static class SettingsCodec
             (s, j) => j["subscriptionUserAgent"] = Trim(s.SubscriptionUserAgent, 256),
             (s, j) =>
             {
-                var value = Str(j, "subscriptionUserAgent", "TornexVPN/1.0.0 Windows")
+                var value = Str(j, "subscriptionUserAgent", "TornexVPN/1.1.0 Windows")
                     .Replace('\r', ' ').Replace('\n', ' ').Trim();
                 s.SubscriptionUserAgent = value.Length == 0
-                    ? "TornexVPN/1.0.0 Windows"
+                    ? "TornexVPN/1.1.0 Windows"
                     : Trim(value, 256);
             }),
         I("subscriptionRequestTimeoutSeconds", s => s.SubscriptionTimeoutSeconds, (s, v) => s.SubscriptionTimeoutSeconds = v, 15, 5, 60),

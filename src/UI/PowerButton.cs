@@ -46,7 +46,7 @@ internal sealed class PowerButton : Control
             var now = DateTime.UtcNow;
             if (_colorTransitionActive)
             {
-s                var progress = Math.Clamp((now - _transitionStartedUtc).TotalMilliseconds / 450.0, 0, 1);
+                var progress = Math.Clamp((now - _transitionStartedUtc).TotalMilliseconds / 450.0, 0, 1);
                 var eased = FastOutSlowIn(progress);
                 _accent = Color.FromArgb(
                     Lerp(_transitionFrom.A, _target.A, eased), Lerp(_transitionFrom.R, _target.R, eased),
