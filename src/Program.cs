@@ -36,6 +36,9 @@ internal static class Program
     private static readonly string InstanceMutexName = OperatingSystem.IsWindows()
         ? @"Local\TornexVPN.Desktop.SingleInstance." + PipeName[("TornexVPN.Activation.".Length)..]
         : "TornexVPN.Desktop.SingleInstance." + PipeName[("TornexVPN.Activation.".Length)..];
+    private static readonly string SubscriptionRefreshMutexName = OperatingSystem.IsWindows()
+        ? @"Local\TornexVPN.SubscriptionBackgroundRefresh"
+        : "TornexVPN.SubscriptionBackgroundRefresh";
 
     private static string CreatePipeName()
     {
@@ -75,8 +78,22 @@ internal static class Program
             TryForwardActivation(StartupArguments.Count > 0 ? StartupArguments : new[] { "--show" });
             return;
         }
+
+        using var subscriptionRefreshMutex = new Mutex(false, SubscriptionRefreshMutexName);
+        var ownsSubscriptionRefreshMutex = false;
         try
         {
+            try
+            {
+                subscriptionRefreshMutex.WaitOne();
+                ownsSubscriptionRefreshMutex = true;
+            }
+            catch (AbandonedMutexException)
+            {
+                ownsSubscriptionRefreshMutex = true;
+                StartupLog.Write("Захват блокировки фонового обновления после аварийного завершения предыдущего процесса.");
+            }
+
             StartActivationPipe();
             AppDomain.CurrentDomain.UnhandledException += (_, e) =>
                 StartupLog.Write($"Необработанное исключение AppDomain (IsTerminating={e.IsTerminating})", e.ExceptionObject as Exception);
@@ -106,12 +123,15 @@ internal static class Program
             }
             catch
             {
-                // The log file remains available even if the message box cannot be shown.
             }
         }
         finally
         {
             try { _pipeCancellation?.Cancel(); } catch { }
+            if (ownsSubscriptionRefreshMutex)
+            {
+                try { subscriptionRefreshMutex.ReleaseMutex(); } catch (ApplicationException) { }
+            }
             try { instanceMutex.ReleaseMutex(); } catch (ApplicationException) { }
         }
     }

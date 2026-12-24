@@ -53,7 +53,6 @@ public static class WindowsProcessCatalog
             }
             catch
             {
-                // Protected/elevated processes often deny access to MainModule.
             }
             finally { process.Dispose(); }
         }
@@ -125,7 +124,6 @@ public static class WindowsProcessCatalog
             }
             catch
             {
-                // Registry permissions and malformed installer registrations vary by vendor.
             }
             finally
             {

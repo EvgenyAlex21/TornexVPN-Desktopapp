@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -136,7 +136,7 @@ public static class SingBoxConfigBuilder
 
     private static JsonObject BuildTunInbound(AppSettings settings)
     {
-        var processes = RoutingPolicyCompiler.NormalizeProcessNames(settings.SelectedPackages);
+        var processes = RoutingPolicyCompiler.NormalizeProcessNames(settings.WindowsSelectedProcessNames);
         if (RoutingPolicyCompiler.NormalizeMode(settings.RoutingMode) == RoutingPolicyCompiler.ModeInclude)
             J.Require(processes.Count > 0, "Режим «Только выбранные» требует хотя бы одного выбранного приложения");
         ValidateTunCidr(settings.TunIpv4Cidr, 4);
@@ -365,7 +365,7 @@ public static class SingBoxConfigBuilder
         var inbounds = config.Arr("inbounds") ?? new JsonArray();
         config["inbounds"] = inbounds;
 
-        var processes = RoutingPolicyCompiler.NormalizeProcessNames(settings.SelectedPackages);
+        var processes = RoutingPolicyCompiler.NormalizeProcessNames(settings.WindowsSelectedProcessNames);
         var mode = RoutingPolicyCompiler.NormalizeMode(settings.RoutingMode);
         if (mode == RoutingPolicyCompiler.ModeInclude)
             J.Require(processes.Count > 0, "Режим «Только выбранные» требует хотя бы одного выбранного приложения");
@@ -508,25 +508,23 @@ public static class SingBoxConfigBuilder
         {
             var server = (JsonObject)servers[index]!;
             var type = server.Str("type").Trim().ToLowerInvariant();
-            J.Require(type is "udp" or "tcp" or "tls" or "https" or "quic" or "h3" or "hosts" or "fakeip" or "local",
-                $"Неподдерживаемый DNS-тип '{type}' в custom JSON. Разрешены UDP/TCP, DoT/DoH/DoQ/DoH3, hosts, local и fakeip");
+            J.Require(type is "tls" or "https" or "quic" or "h3" or "hosts" or "fakeip" or "local",
+                $"Небезопасный или неподдерживаемый DNS-тип '{type}' в custom JSON. Разрешены DoT/DoH/DoQ/DoH3, hosts, local и fakeip");
             var tag = server.Str("tag").Trim();
-            if (type is "udp" or "tcp" or "tls" or "https" or "quic" or "h3")
+            if (type is "tls" or "https" or "quic" or "h3")
             {
                 var host = server.Str("server").Trim();
                 J.Require(host.Length > 0, $"У внешнего DNS-сервера '{tag}' отсутствует server");
-                if (!IPAddress.TryParse(host, out _) && !server.Has("domain_resolver"))
-                    server.Put("domain_resolver", bootstrapTag);
-                if (type is "tls" or "https" or "quic" or "h3")
+                J.Require(server["tls"] is null || server["tls"] is JsonObject, $"Параметр tls у DNS-сервера '{tag}' должен быть JSON-объектом");
+                var tls = server.Obj("tls") ?? new JsonObject();
+                J.Require(!tls.Bool("insecure"), $"DNS '{tag}' отключает проверку TLS-сертификата; небезопасная конфигурация отклонена");
+                tls.Put("enabled", true).Put("insecure", false);
+                if (tls.Str("server_name").Trim().Length == 0)
                 {
-                    J.Require(server["tls"] is null || server["tls"] is JsonObject, $"Параметр tls у DNS-сервера '{tag}' должен быть JSON-объектом");
-                    var tls = server.Obj("tls") ?? new JsonObject();
-                    J.Require(!tls.Bool("insecure"), $"DNS '{tag}' отключает проверку TLS-сертификата; небезопасная конфигурация отклонена");
-                    tls.Put("enabled", true).Put("insecure", false);
-                    if (tls.Str("server_name").Trim().Length == 0) tls.Put("server_name", host);
-                    server.Put("tls", tls);
+                    J.Require(!IPAddress.TryParse(host, out _), $"Для DNS '{tag}' с IP-адресом требуется tls.server_name");
+                    tls.Put("server_name", host);
                 }
-                server.Put("detour", finalTag);
+                server.Put("tls", tls).Put("detour", finalTag);
             }
         }
 

@@ -1,4 +1,4 @@
-using Avalonia;
+﻿using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Shapes;
@@ -647,7 +647,7 @@ internal sealed class Spinner : Control
     public Spinner(double size, Color color)
     {
         Width = size; Height = size; _color = color;
-        _timer.Tick += (_, _) => { _angle = (_angle + 6) % 360; InvalidateVisual(); };
+        _timer.Tick += (_, _) => { _angle = (_angle + 4.32) % 360; InvalidateVisual(); };
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e) { base.OnAttachedToVisualTree(e); _timer.Start(); }

@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -53,7 +53,7 @@ public sealed class WfpKillSwitchService : IDisposable
     private readonly List<ulong> _lanFilterIds = [];
     private readonly List<ulong> _tunInterfaceFilterIds = [];
     private ulong? _allowedTunInterfaceLuid;
-    private bool? _lanBypass;
+    private bool? _lanTrafficAllowed;
     private bool _disposed;
 
     public bool IsActive => _engine != IntPtr.Zero;
@@ -75,7 +75,7 @@ public sealed class WfpKillSwitchService : IDisposable
                 OpenSessionAndInstallBaseFilters(settings);
                 openedNow = true;
             }
-            else UpdateLanPolicy(settings.BypassLan);
+            else UpdateLanPolicy(ShouldPermitLanTraffic(settings));
             ReplaceEndpointFilters(endpoints);
         }
         catch
@@ -84,6 +84,56 @@ public sealed class WfpKillSwitchService : IDisposable
             throw;
         }
         finally { _sync.Release(); }
+    }
+
+    /// <summary>
+    /// Waits until Windows registers the named TUN interface. This is deliberately
+    /// separate from the WFP permit operation so the engine can report Running only
+    /// after TUN exists even when Kill Switch is disabled.
+    /// </summary>
+    public async Task WaitForTunInterfaceAvailableAsync(string interfaceName = "TornexVPN", TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+    {
+        var deadline = DateTimeOffset.UtcNow + (timeout ?? TimeSpan.FromSeconds(15));
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (IsTunInterfaceOperational(interfaceName)) return;
+            await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+        }
+        throw new TimeoutException($"Адаптер TUN '{interfaceName}' не появился в Windows.");
+    }
+
+    /// <summary>Waits until Windows removes the named TUN interface after sing-box stops.</summary>
+    public async Task WaitForTunInterfaceGoneAsync(string interfaceName = "TornexVPN", TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+    {
+        var deadline = DateTimeOffset.UtcNow + (timeout ?? TimeSpan.FromSeconds(6));
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!IsTunInterfacePresent(interfaceName)) return;
+            await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+        }
+        throw new TimeoutException($"Адаптер TUN '{interfaceName}' не исчез после остановки VPN-ядра.");
+    }
+
+    private static bool IsTunInterfacePresent(string interfaceName)
+    {
+        try { return ConvertInterfaceNameToLuid(interfaceName, out var luid) == 0 && luid != 0; }
+        catch (DllNotFoundException) { return false; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
+
+    private static bool IsTunInterfaceOperational(string interfaceName)
+    {
+        if (!IsTunInterfacePresent(interfaceName)) return false;
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces().Any(adapter =>
+                adapter.Name.Equals(interfaceName, StringComparison.OrdinalIgnoreCase) &&
+                adapter.OperationalStatus == OperationalStatus.Up);
+        }
+        catch (NetworkInformationException) { return false; }
+        catch (PlatformNotSupportedException) { return false; }
     }
 
     /// <summary>Wait until sing-box creates its named TUN adapter and allow only that interface.</summary>
@@ -134,6 +184,20 @@ public sealed class WfpKillSwitchService : IDisposable
     {
         if (profile is null) throw new ArgumentNullException(nameof(profile));
         var endpoints = await ResolveAllowedEndpointsWithScopedDnsAsync(profile, settings, cancellationToken).ConfigureAwait(false);
+
+        var temporaryDnsEndpoints = GetSystemDnsResolvers()
+            .SelectMany(resolver => new[]
+            {
+                new Endpoint(resolver, 53, 17),
+                new Endpoint(resolver, 53, 6)
+            });
+        var dnsKeys = temporaryDnsEndpoints.Select(endpoint => endpoint.Key).ToHashSet(StringComparer.Ordinal);
+        endpoints = endpoints
+            .Concat(temporaryDnsEndpoints)
+            .GroupBy(endpoint => endpoint.Key, StringComparer.Ordinal)
+            .Select(group => group.First())
+            .ToList();
+
         await _sync.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -155,7 +219,12 @@ public sealed class WfpKillSwitchService : IDisposable
                 InTransaction(() =>
                 {
                     foreach (var endpoint in additions)
-                        created.Add((endpoint.Key, AddEndpointPermits(endpoint)));
+                    {
+                        var filterIds = dnsKeys.Contains(endpoint.Key)
+                            ? AddDnsResolverPermits(endpoint.Address, endpoint.Protocol)
+                            : AddEndpointPermits(endpoint);
+                        created.Add((endpoint.Key, filterIds));
+                    }
                 });
                 foreach (var item in created)
                     _temporaryEndpointIds[item.Key] = new TemporaryEndpoint(item.FilterIds, 0);
@@ -266,8 +335,8 @@ public sealed class WfpKillSwitchService : IDisposable
                     {
                         foreach (var resolver in resolvers)
                         {
-                            temporaryDnsFilterIds.AddRange(AddEndpointPermits(new Endpoint(resolver, 53, 17)));
-                            temporaryDnsFilterIds.AddRange(AddEndpointPermits(new Endpoint(resolver, 53, 6)));
+                            temporaryDnsFilterIds.AddRange(AddDnsResolverPermits(resolver, 17));
+                            temporaryDnsFilterIds.AddRange(AddDnsResolverPermits(resolver, 6));
                         }
                     });
                 }
@@ -428,8 +497,9 @@ public sealed class WfpKillSwitchService : IDisposable
                 AddFilter(LayerOutboundIpPacketV6, "Permit IPv6 link-local multicast control traffic", ActionPermit, PermitWeight,
                     [V6Condition(ConditionRemoteAddress, IPAddress.Parse("ff02::"), 16)]);
                 AddDhcpV4Permits();
-                _lanBypass = settings.BypassLan;
-                if (settings.BypassLan) _lanFilterIds.AddRange(CreateLanPermits());
+                var permitLanTraffic = ShouldPermitLanTraffic(settings);
+                _lanTrafficAllowed = permitLanTraffic;
+                if (permitLanTraffic) _lanFilterIds.AddRange(CreateLanPermits());
                 AddBlockAll(LayerOutboundTransportV4);
                 AddBlockAll(LayerOutboundTransportV6);
                 AddBlockAll(LayerOutboundIpPacketV4);
@@ -458,19 +528,22 @@ public sealed class WfpKillSwitchService : IDisposable
         foreach (var pair in newFilterIds) _endpointFilterIds[pair.Key] = pair.Value;
     }
 
-    private void UpdateLanPolicy(bool bypassLan)
+    private static bool ShouldPermitLanTraffic(AppSettings settings) =>
+        settings.BypassLan || (settings.LocalProxyEnabled && settings.LocalProxyAllowLan);
+
+    private void UpdateLanPolicy(bool permitLanTraffic)
     {
-        if (_lanBypass == bypassLan) return;
+        if (_lanTrafficAllowed == permitLanTraffic) return;
         var newFilterIds = new List<ulong>();
         InTransaction(() =>
         {
             foreach (var id in _lanFilterIds)
                 Check(FwpmFilterDeleteById0(_engine, id), "FwpmFilterDeleteById0 (LAN policy)");
-            if (bypassLan) newFilterIds.AddRange(CreateLanPermits());
+            if (permitLanTraffic) newFilterIds.AddRange(CreateLanPermits());
         });
         _lanFilterIds.Clear();
         _lanFilterIds.AddRange(newFilterIds);
-        _lanBypass = bypassLan;
+        _lanTrafficAllowed = permitLanTraffic;
     }
 
     private void AddDhcpV4Permits()
@@ -503,6 +576,29 @@ public sealed class WfpKillSwitchService : IDisposable
 
     private ulong AddInterfacePermit(Guid layer, ulong luid) => AddFilter(layer, "Permit TornexVPN TUN interface", ActionPermit, PermitWeight,
         [UInt64Condition(ConditionLocalInterface, luid)]);
+
+    /// <summary>
+    /// A temporary system-DNS exception must not open every protocol to the resolver IP.
+    /// The transport-layer filter is limited to destination port 53 and UDP/TCP; the
+    /// packet-layer companion is limited to the same IP protocol. Other destinations,
+    /// ports and protocols remain covered by the block filters.
+    /// </summary>
+    private List<ulong> AddDnsResolverPermits(IPAddress address, byte protocol)
+    {
+        var ipv4 = address.AddressFamily == AddressFamily.InterNetwork;
+        var transportLayer = ipv4 ? LayerOutboundTransportV4 : LayerOutboundTransportV6;
+        var packetLayer = ipv4 ? LayerOutboundIpPacketV4 : LayerOutboundIpPacketV6;
+        var addressCondition = ipv4
+            ? V4Condition(ConditionRemoteAddress, address)
+            : V6Condition(ConditionRemoteAddress, address);
+        return
+        [
+            AddFilter(transportLayer, $"Permit temporary DNS {address}:53/{(protocol == 17 ? "UDP" : "TCP")}", ActionPermit, PermitWeight,
+                [addressCondition, UInt16Condition(ConditionRemotePort, 53), UInt8Condition(ConditionIpProtocol, protocol)]),
+            AddFilter(packetLayer, $"Permit temporary DNS packet {address}/{(protocol == 17 ? "UDP" : "TCP")}", ActionPermit, PermitWeight,
+                [ipv4 ? V4Condition(ConditionRemoteAddress, address) : V6Condition(ConditionRemoteAddress, address), UInt8Condition(ConditionIpProtocol, protocol)])
+        ];
+    }
 
     private List<ulong> AddEndpointPermits(Endpoint endpoint)
     {
@@ -650,7 +746,7 @@ public sealed class WfpKillSwitchService : IDisposable
         _lanFilterIds.Clear();
         _tunInterfaceFilterIds.Clear();
         _allowedTunInterfaceLuid = null;
-        _lanBypass = null;
+        _lanTrafficAllowed = null;
         if (handle != IntPtr.Zero) _ = FwpmEngineClose0(handle);
     }
 

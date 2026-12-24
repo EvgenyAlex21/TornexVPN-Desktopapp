@@ -47,7 +47,7 @@ public static class SubscriptionBackgroundRefreshRunner
             foreach (var subscription in snapshot.Subscriptions.Where(x => x.Enabled).ToList())
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var interval = Math.Clamp(subscription.CustomRefreshIntervalMinutes ?? snapshot.Settings.SubscriptionRefreshIntervalMinutes, 15, 43800);
+                var interval = Math.Clamp(subscription.CustomRefreshIntervalMinutes ?? snapshot.Settings.SubscriptionRefreshIntervalMinutes, 30, 43800);
                 if (now - subscription.UpdatedAt < TimeSpan.FromMinutes(interval)) continue;
 
                 try
@@ -78,6 +78,9 @@ public static class SubscriptionBackgroundRefreshRunner
                     await store.SaveAsync(latest, cancellationToken);
                     snapshot = latest;
                     StartupLog.Write($"Фоново обновлена подписка '{latestSubscription.Name}': серверов {count}.");
+                    if (latest.Settings.NotifyOnSubscriptionUpdate)
+                        await WindowsSubscriptionExpiryNotificationService.NotifySubscriptionUpdatedAsync(
+                            latestSubscription.Name, count, cancellationToken);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -136,18 +139,19 @@ public static class SubscriptionBackgroundRefreshRunner
 
     private static int ApplyRefresh(AppSnapshot snapshot, SubscriptionProfile subscription, SubscriptionFetchResult fetched)
     {
+
         var distinctProfiles = fetched.Profiles
             .Where(x => !string.IsNullOrWhiteSpace(x.RawConfig))
-            .DistinctBy(x => x.RawConfig.Trim(), StringComparer.Ordinal)
+            .DistinctBy(x => x.RawConfig, StringComparer.Ordinal)
             .ToList();
         if (distinctProfiles.Count == 0)
             throw new InvalidOperationException("В ответе нет распознаваемых VPN-конфигураций.");
 
         var oldNodes = snapshot.Nodes
-            .Where(node => node.SubscriptionId == subscription.Id || subscription.NodeIds.Contains(node.Id))
+            .Where(node => node.SubscriptionId == subscription.Id)
             .ToList();
         var oldByConfig = oldNodes
-            .GroupBy(node => node.RawConfig.Trim(), StringComparer.Ordinal)
+            .GroupBy(node => node.RawConfig, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => new Queue<NodeProfile>(group), StringComparer.Ordinal);
         var capacity = Math.Max(0, 2000 - (snapshot.Nodes.Count - oldNodes.Count));
         if (capacity == 0)
@@ -159,7 +163,7 @@ public static class SubscriptionBackgroundRefreshRunner
         foreach (var node in replacements)
         {
             node.SubscriptionId = subscription.Id;
-            if (oldByConfig.TryGetValue(node.RawConfig.Trim(), out var queue) && queue.Count > 0)
+            if (oldByConfig.TryGetValue(node.RawConfig, out var queue) && queue.Count > 0)
             {
                 var previous = queue.Dequeue();
                 node.Id = previous.Id;
@@ -171,7 +175,7 @@ public static class SubscriptionBackgroundRefreshRunner
                 node.LastProbeAt = previous.LastProbeAt;
                 node.LastTunnelLatencyMs = previous.LastTunnelLatencyMs;
             }
-            if (oldNodes.Any(old => old.Id == selectedBefore && old.RawConfig.Trim() == node.RawConfig.Trim()))
+            if (oldNodes.Any(old => old.Id == selectedBefore && old.RawConfig == node.RawConfig))
                 selectedReplacement = node.Id;
         }
 
@@ -179,8 +183,8 @@ public static class SubscriptionBackgroundRefreshRunner
         snapshot.Nodes.AddRange(replacements);
         subscription.NodeIds = replacements.Select(x => x.Id).ToList();
         subscription.UpdatedAt = fetched.DownloadedAt;
-        subscription.Usage = ParseUsage(fetched.UserInfo);
-        subscription.WebPageUrl = ParseHttpsUrl(fetched.WebPageUrl);
+        subscription.Usage = ParseUsage(fetched.UserInfo) ?? subscription.Usage;
+        subscription.WebPageUrl = ParseHttpsUrl(fetched.WebPageUrl) ?? subscription.WebPageUrl;
         if (oldNodes.Any(x => x.Id == selectedBefore))
             snapshot.SelectedNodeId = selectedReplacement ?? replacements.FirstOrDefault()?.Id ?? snapshot.Nodes.FirstOrDefault()?.Id;
         return replacements.Count;

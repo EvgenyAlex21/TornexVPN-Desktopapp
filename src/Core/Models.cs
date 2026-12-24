@@ -80,7 +80,10 @@ public sealed class AppSettings
 {
     public string DnsMode { get; set; } = "cloudflare";
     public string RoutingMode { get; set; } = "all";
+    /// <summary>Android package IDs retained for cross-platform backup compatibility.</summary>
     public List<string> SelectedPackages { get; set; } = [];
+    /// <summary>Windows process names used by process_name routing; never stores Android package IDs.</summary>
+    public List<string> WindowsSelectedProcessNames { get; set; } = [];
     public List<string> DirectDomains { get; set; } = [];
     public List<string> ProxyDomains { get; set; } = [];
     public List<string> BlockedDomains { get; set; } = [];

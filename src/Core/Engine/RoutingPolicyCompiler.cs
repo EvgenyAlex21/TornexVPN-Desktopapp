@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -18,10 +18,15 @@ public static class RoutingPolicyCompiler
     {
         ruleSetDownloadDetour ??= finalOutbound;
         J.Require(!string.IsNullOrWhiteSpace(finalOutbound), "Не задан конечный маршрут");
-        var processes = NormalizeProcessNames(settings.SelectedPackages);
+        var processes = NormalizeProcessNames(settings.WindowsSelectedProcessNames);
         var directDomains = NormalizeDomains(settings.DirectDomains);
         var proxyDomains = NormalizeDomains(settings.ProxyDomains);
         var blockedDomains = NormalizeDomains(settings.BlockedDomains);
+        var directIpCidrs = NormalizeCidrs(settings.DirectIpCidrs);
+        var blockedIpCidrs = NormalizeCidrs(settings.BlockedIpCidrs);
+        var directProcesses = NormalizeProcessNames(settings.DirectProcessNames);
+        var proxyProcesses = NormalizeProcessNames(settings.ProxyProcessNames);
+        var blockedProcesses = NormalizeProcessNames(settings.BlockedProcessNames);
 
         var mode = NormalizeMode(settings.RoutingMode);
         if (mode == ModeInclude)
@@ -37,6 +42,17 @@ public static class RoutingPolicyCompiler
         rules.Add(new JsonObject().Put("port", new JsonArray(53)).Put("action", "hijack-dns"));
         if (settings.BlockUdpTraffic)
             rules.Add(new JsonObject().Put("network", J.ArrOf("udp")).Put("action", "reject"));
+
+        if (blockedProcesses.Count > 0)
+            rules.Add(new JsonObject().Put("process_name", J.ArrOf(blockedProcesses)).Put("action", "reject"));
+        if (blockedIpCidrs.Count > 0)
+            rules.Add(new JsonObject().Put("ip_cidr", J.ArrOf(blockedIpCidrs)).Put("action", "reject"));
+        if (directProcesses.Count > 0)
+            rules.Add(new JsonObject().Put("process_name", J.ArrOf(directProcesses)).Put("action", "route").Put("outbound", "direct"));
+        if (directIpCidrs.Count > 0)
+            rules.Add(new JsonObject().Put("ip_cidr", J.ArrOf(directIpCidrs)).Put("action", "route").Put("outbound", "direct"));
+        if (proxyProcesses.Count > 0)
+            rules.Add(new JsonObject().Put("process_name", J.ArrOf(proxyProcesses)).Put("action", "route").Put("outbound", finalOutbound));
 
         var hasDomainMatchers = directDomains.Count > 0 || proxyDomains.Count > 0 || blockedDomains.Count > 0 || effective.Any(r => r.Domains.Count > 0);
         if (settings.SniffingEnabled && (hasDomainMatchers || settings.QuicMode != "proxy"))
@@ -196,6 +212,27 @@ public static class RoutingPolicyCompiler
         return (ports, ranges);
     }
 
+    private static List<string> NormalizeCidrs(IEnumerable<string> values)
+    {
+        var rawValues = values.ToList();
+        J.Require(rawValues.Count <= 200, "Можно добавить не более 200 IP-адресов или CIDR в один список");
+        return rawValues.Select(value =>
+        {
+            var raw = value.Trim();
+            if (!raw.Contains('/'))
+            {
+                var ip = IpLiteral.Parse(raw);
+                return $"{ip}/{(IpLiteral.ByteLength(ip) == 4 ? 32 : 128)}";
+            }
+
+            ValidateCidr(raw);
+            var parts = raw.Split('/', 2);
+            var address = IpLiteral.Parse(parts[0]);
+            var prefix = int.Parse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture);
+            return $"{address}/{prefix}";
+        }).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(value => value, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
     private static void ValidateCidr(string value)
     {
         var parts = value.Trim().Split('/', 2);
@@ -224,9 +261,13 @@ public static class RoutingPolicyCompiler
     {
         var list = values.ToList();
         J.Require(list.Count <= 500, "Слишком много приложений в правиле маршрутизации");
-        return list.Select(x => x.Trim()).Where(IsValidProcessName).Distinct(StringComparer.OrdinalIgnoreCase)
+        var normalized = list.Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
+        J.Require(normalized.All(IsValidProcessName), "Имя процесса не должно содержать путь, двоеточие или недопустимые символы. Укажите только имя EXE, например chrome.exe.");
+        return normalized.Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
     }
+
+    public static List<string> NormalizeIpCidrs(IEnumerable<string> values) => NormalizeCidrs(values);
 
     public static bool IsValidProcessName(string value) =>
         value.Length is >= 1 and <= 255 && value.IndexOfAny(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) < 0 && !value.StartsWith('.');

@@ -39,6 +39,7 @@ internal sealed class HomeContext
     public string ConnectionStyle { get; set; } = "classic";
     public bool PinConnectionButton { get; set; } = true;
     public bool ShowMemoryMonitor { get; set; }
+    public bool IsBusy { get; set; }
     /// <summary>Android переключается на compact в ландшафте; на ПК — при низком окне.</summary>
     public bool ForceCompact { get; set; }
 
@@ -57,8 +58,21 @@ internal sealed class HomeContext
 internal sealed class NxHome
 {
     private static Color? _lastAccent;
-    private readonly HomeContext _ctx;
+    private HomeContext _ctx;
     private TextBlock? _duration;
+    private TextBlock? _durationCaption;
+    private TextBlock? _connectionTitle;
+    private TextBlock? _connectionSubtitle;
+    private TextBlock? _statusLabel;
+    private Border? _statusPill;
+    private PowerButton? _powerButton;
+    private Button? _autoSelectButton;
+    private Border? _autoSelectSurface;
+    private Spinner? _autoSelectSpinner;
+    private Control? _autoSelectIcon;
+    private TextBlock? _autoSelectLabel;
+    private Border? _selectedCardHost;
+    private string? _selectedCardSignature;
     private TextBlock? _memory;
     private TextBlock? _downRate, _downTotal, _upRate, _upTotal;
     private ScrollViewer? _scrollViewer;
@@ -96,6 +110,102 @@ internal sealed class NxHome
         }
     }
 
+    private NodeProfile? DisplayedNode => _ctx.Snapshot.Nodes.FirstOrDefault(n => n.Id == _ctx.DisplayNodeId)
+        ?? _ctx.Snapshot.Nodes.FirstOrDefault(n => n.Id == _ctx.Snapshot.SelectedNodeId);
+
+    private static string StatusText(EngineStatus status) => status.State switch
+    {
+        TunnelState.Running => "ONLINE",
+        TunnelState.Paused => "PAUSED",
+        TunnelState.Starting or TunnelState.Reconnecting => "WAIT",
+        TunnelState.Failed => "ERROR",
+        _ => "OFFLINE"
+    };
+
+    private static string ConnectionTitle(EngineStatus status) => status.State switch
+    {
+        TunnelState.Running => "Подключено",
+        TunnelState.Paused => "Приостановлено",
+        TunnelState.Starting or TunnelState.Reconnecting => "Подключение…",
+        TunnelState.Failed => "Не удалось подключиться",
+        _ => "Не подключено"
+    };
+
+    private string ConnectionSubtitle()
+    {
+        if (Connected) return "Системный туннель создан";
+        if (Paused) return "VPN остановлен временно. Нажмите, чтобы возобновить.";
+        if (Starting) return "Запускаем ядро sing-box";
+        if (Failed) return "Нажмите кнопку, чтобы повторить";
+        return DisplayedNode is null
+            ? (_ctx.Snapshot.Nodes.Count > 0 ? "Выберите сервер во вкладке «Серверы»" : "Сначала добавьте сервер")
+            : "Нажмите, чтобы подключиться";
+    }
+
+    private string SelectedCardKey(NodeProfile? node) => node is null
+        ? "empty|" + _ctx.Snapshot.Nodes.Count
+        : string.Join("|", node.Id, _ctx.Status.State, _ctx.LatencyMs, node.LastLatencyMs, node.LastTunnelLatencyMs,
+            _ctx.ProbeSummary, _ctx.SelectedProbeRunning, _ctx.SelectedPingMs, _ctx.SelectedTunnelPingMs);
+
+    /// <summary>Apply connection/probe progress changes to existing controls; this deliberately avoids rebuilding the page.</summary>
+    public void UpdateContext(HomeContext context)
+    {
+        var previousStatus = _ctx.Status.State;
+        var previousTraffic = _ctx.Traffic;
+        _ctx = context;
+
+        if (Connected && !_ctx.Traffic.Available && previousTraffic.Available)
+            _ctx.Traffic = previousTraffic;
+
+        _powerButton?.UpdateState(Connected, Starting, Failed, Paused, !context.IsBusy);
+        if (_powerButton is not null) _lastAccent = _powerButton.CurrentAccent;
+        if (_connectionTitle is not null) _connectionTitle.Text = ConnectionTitle(context.Status);
+        if (_connectionSubtitle is not null) _connectionSubtitle.Text = ConnectionSubtitle();
+        if (_durationCaption is not null) _durationCaption.IsVisible = Connected;
+        if (_duration is not null)
+        {
+            _duration.IsVisible = Connected;
+            _duration.Text = Connected && context.Status.ConnectedAt is { } since
+                ? Nx.FormatDuration(DateTimeOffset.UtcNow - since) : "00:00:00";
+        }
+
+        var accent = Accent;
+        if (_statusPill is not null)
+        {
+            _statusPill.Background = Nx.B(Nx.A(accent, 0.14));
+            _statusPill.BorderBrush = Brushes.Transparent;
+        }
+        if (_statusLabel is not null)
+        {
+            _statusLabel.Text = StatusText(context.Status);
+            _statusLabel.Foreground = Nx.B(accent);
+        }
+
+        if (_autoSelectLabel is not null)
+            _autoSelectLabel.Text = context.AutoSelectRunning
+                ? $"Проверяем серверы: {context.AutoSelectProgress}/{context.AutoSelectTotal}"
+                : "Автовыбор быстрого сервера";
+        if (_autoSelectSpinner is not null) _autoSelectSpinner.IsVisible = context.AutoSelectRunning;
+        if (_autoSelectIcon is not null) _autoSelectIcon.IsVisible = !context.AutoSelectRunning;
+        if (_autoSelectButton is not null) _autoSelectButton.IsEnabled = context.AutoSelectAvailable && !context.AutoSelectRunning;
+        if (_autoSelectSurface is not null)
+        {
+            _autoSelectSurface.Background = Nx.B(context.AutoSelectAvailable && !context.AutoSelectRunning ? Nx.Surface : Nx.A(Nx.Surface, 0.6));
+            _autoSelectSurface.BorderBrush = Nx.B(context.AutoSelectAvailable && !context.AutoSelectRunning ? Nx.Line : Nx.A(Nx.Line, 0.5));
+        }
+
+        var displayed = DisplayedNode;
+        var cardKey = SelectedCardKey(displayed);
+        if (_selectedCardHost is not null && !string.Equals(cardKey, _selectedCardSignature, StringComparison.Ordinal))
+        {
+            _selectedCardHost.Child = displayed is null ? BuildEmptyServerCard() : BuildSelectedCard(displayed);
+            _selectedCardSignature = cardKey;
+        }
+
+        UpdateTraffic(_ctx.Traffic);
+        if (previousStatus != context.Status.State || context.Status.ConnectedAt is not null) Tick();
+    }
+
     public Control Build()
     {
         var selected = _ctx.Snapshot.Nodes.FirstOrDefault(n => n.Id == _ctx.DisplayNodeId)
@@ -120,10 +230,7 @@ internal sealed class NxHome
             items.Children.Add(BuildConnectionPanel(compact, selected != null));
         }
 
-        items.Children.Add(Nx.GhostButton(
-            _ctx.AutoSelectRunning ? $"Проверяем серверы: {_ctx.AutoSelectProgress}/{_ctx.AutoSelectTotal}" : "Автовыбор быстрого сервера",
-            _ctx.OnAutoSelect, Nx.Icons.Speed,
-            enabled: _ctx.AutoSelectAvailable && !_ctx.AutoSelectRunning, loading: _ctx.AutoSelectRunning));
+        items.Children.Add(BuildAutoSelectButton());
 
         if (Failed && !string.IsNullOrWhiteSpace(_ctx.Message))
         {
@@ -135,7 +242,13 @@ internal sealed class NxHome
             items.Children.Add(Nx.Card(errorColumn, borderColor: Nx.A(Nx.Red, 0.45), container: Nx.A(Nx.Red, 0.07)));
         }
 
-        items.Children.Add(selected == null ? BuildEmptyServerCard() : BuildSelectedCard(selected));
+        _selectedCardHost = new Border
+        {
+            Background = Brushes.Transparent,
+            Child = selected == null ? BuildEmptyServerCard() : BuildSelectedCard(selected)
+        };
+        _selectedCardSignature = SelectedCardKey(selected);
+        items.Children.Add(_selectedCardHost);
 
         var traffic = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 12 };
         var tr = _ctx.Traffic;
@@ -189,58 +302,100 @@ internal sealed class NxHome
         ((Control)logo.Child!).HorizontalAlignment = HorizontalAlignment.Center;
         ((Control)logo.Child!).VerticalAlignment = VerticalAlignment.Center;
 
-        var status = Connected ? "ONLINE" : Paused ? "PAUSED" : Starting ? "WAIT" : Failed ? "ERROR" : "OFFLINE";
+        var status = StatusText(_ctx.Status);
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), Margin = new Thickness(20, 6) };
         var title = Nx.Label("Tornex", 20, Nx.Text, FontWeight.Bold);
         title.Margin = new Thickness(10, 0, 0, 0);
         title.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(title, 1);
-        var pill = Nx.Pill(status, Accent);
-        pill.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(pill, 2);
-        grid.Children.Add(logo); grid.Children.Add(title); grid.Children.Add(pill);
+        _statusPill = Nx.Pill(status, Accent);
+        _statusLabel = _statusPill.Child as TextBlock;
+        _statusPill.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(_statusPill, 2);
+        grid.Children.Add(logo); grid.Children.Add(title); grid.Children.Add(_statusPill);
         return new Border { Background = Nx.B(Nx.A(Nx.Bg, 0.98)), Child = grid };
     }
 
     private StackPanel BuildConnectionPanel(bool compact, bool hasSelectedServer)
     {
-        var hasServers = _ctx.Snapshot.Nodes.Count > 0;
         var panel = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
-        _duration = null;
-        if (Connected && _ctx.Status.ConnectedAt is { } since)
-        {
-            var caption = Nx.Label("Время подключения", 12, Nx.Muted);
-            caption.HorizontalAlignment = HorizontalAlignment.Center;
-            panel.Children.Add(caption);
-            _duration = Nx.Label(Nx.FormatDuration(DateTimeOffset.UtcNow - since), compact ? 18 : 22, Nx.Text, FontWeight.SemiBold, letterSpacing: 3);
-            _duration.HorizontalAlignment = HorizontalAlignment.Center;
-            _duration.Margin = new Thickness(0, 0, 0, 8);
-            panel.Children.Add(_duration);
-        }
+        _durationCaption = Nx.Label("Время подключения", 12, Nx.Muted);
+        _durationCaption.HorizontalAlignment = HorizontalAlignment.Center;
+        _durationCaption.IsVisible = Connected;
+        panel.Children.Add(_durationCaption);
+        _duration = Nx.Label(
+            Connected && _ctx.Status.ConnectedAt is { } since ? Nx.FormatDuration(DateTimeOffset.UtcNow - since) : "00:00:00",
+            compact ? 18 : 22, Nx.Text, FontWeight.SemiBold, letterSpacing: 3);
+        _duration.HorizontalAlignment = HorizontalAlignment.Center;
+        _duration.Margin = new Thickness(0, 0, 0, 8);
+        _duration.IsVisible = Connected;
+        panel.Children.Add(_duration);
 
-        var power = new PowerButton(Connected, Starting, Failed, compact, _lastAccent, Paused);
-        _lastAccent = power.CurrentAccent;
-        power.Clicked += _ctx.OnConnect;
-        panel.Children.Add(power);
+        _powerButton = new PowerButton(Connected, Starting, Failed, compact, _lastAccent, Paused);
+        _lastAccent = _powerButton.CurrentAccent;
+        _powerButton.IsEnabled = !_ctx.IsBusy;
+        _powerButton.Clicked += () => _ctx.OnConnect();
+        panel.Children.Add(_powerButton);
 
-        var title = Nx.Label(
-            Connected ? "Подключено" : Paused ? "Приостановлено" : Starting ? "Подключение…" : Failed ? "Не удалось подключиться" : "Не подключено",
-            compact ? 20 : 24, Nx.Text, FontWeight.Bold);
-        title.HorizontalAlignment = HorizontalAlignment.Center;
-        panel.Children.Add(title);
+        _connectionTitle = Nx.Label(ConnectionTitle(_ctx.Status), compact ? 20 : 24, Nx.Text, FontWeight.Bold);
+        _connectionTitle.HorizontalAlignment = HorizontalAlignment.Center;
+        panel.Children.Add(_connectionTitle);
 
-        var sub = Nx.Label(
-            Connected ? "Системный туннель создан"
-            : Paused ? "VPN остановлен временно. Нажмите, чтобы возобновить."
-            : Starting ? "Запускаем ядро sing-box"
-            : Failed ? "Нажмите кнопку, чтобы повторить"
-            : !hasSelectedServer && hasServers ? "Выберите сервер во вкладке «Серверы»"
-            : !hasSelectedServer ? "Сначала добавьте сервер"
-            : "Нажмите, чтобы подключиться", 13, Nx.Muted);
-        sub.HorizontalAlignment = HorizontalAlignment.Center;
-        sub.Margin = new Thickness(0, 4, 0, 0);
-        panel.Children.Add(sub);
+        _connectionSubtitle = Nx.Label(ConnectionSubtitle(), 13, Nx.Muted);
+        _connectionSubtitle.HorizontalAlignment = HorizontalAlignment.Center;
+        _connectionSubtitle.Margin = new Thickness(0, 4, 0, 0);
+        panel.Children.Add(_connectionSubtitle);
         return panel;
+    }
+
+    private Control BuildAutoSelectButton()
+    {
+        var running = _ctx.AutoSelectRunning;
+        var tint = _ctx.AutoSelectAvailable && !running ? Nx.Text : Nx.Muted;
+        var row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Spacing = 8
+        };
+        _autoSelectSpinner = new Spinner(18, tint) { IsVisible = running };
+        _autoSelectIcon = Nx.Icon(Nx.Icons.Speed, tint, 18);
+        _autoSelectIcon.IsVisible = !running;
+        _autoSelectLabel = Nx.Label(
+            running ? $"Проверяем серверы: {_ctx.AutoSelectProgress}/{_ctx.AutoSelectTotal}" : "Автовыбор быстрого сервера",
+            13, tint, FontWeight.SemiBold, wrap: true, maxLines: 2);
+        _autoSelectLabel.HorizontalAlignment = HorizontalAlignment.Center;
+        _autoSelectLabel.TextAlignment = TextAlignment.Center;
+        row.Children.Add(_autoSelectSpinner);
+        row.Children.Add(_autoSelectIcon);
+        row.Children.Add(_autoSelectLabel);
+        var centered = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,*"), HorizontalAlignment = HorizontalAlignment.Stretch };
+        Grid.SetColumn(row, 1);
+        centered.Children.Add(row);
+        _autoSelectSurface = new Border
+        {
+            Height = 48,
+            CornerRadius = new CornerRadius(16),
+            Padding = new Thickness(16, 0),
+            Background = Nx.B(_ctx.AutoSelectAvailable && !running ? Nx.Surface : Nx.A(Nx.Surface, 0.6)),
+            BorderBrush = Nx.B(_ctx.AutoSelectAvailable && !running ? Nx.Line : Nx.A(Nx.Line, 0.5)),
+            BorderThickness = new Thickness(1),
+            Child = centered
+        };
+        _autoSelectButton = new Button
+        {
+            Content = _autoSelectSurface,
+            Background = Brushes.Transparent,
+            BorderBrush = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            IsEnabled = _ctx.AutoSelectAvailable && !running
+        };
+        _autoSelectButton.Click += (_, _) => _ctx.OnAutoSelect();
+        return _autoSelectButton;
     }
 
     private Control BuildSelectedCard(NodeProfile selected)
@@ -292,7 +447,7 @@ internal sealed class NxHome
 
         if (_ctx.SelectedPingMs != null || _ctx.SelectedTunnelPingMs != null)
             column.Children.Add(Nx.Label("Узел — TCP/ICMP до адреса сервера; «Через VPN» — полный HTTPS-запрос через активный туннель.", 9, Nx.Muted, wrap: true));
-        if (Connected && _ctx.SelectedTunnelPingMs == null)
+        if (Connected && _ctx.LatencyMs == null)
             column.Children.Add(Nx.Label("Задержка через активный VPN ещё не измерена", 10, Nx.Muted));
 
         return Nx.Card(column, onClick: () => _ctx.OnOpenSelectedServer(selected));

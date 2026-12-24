@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
@@ -88,6 +88,8 @@ public sealed class SecureProfileStore
                 snapshot.Nodes ??= [];
                 snapshot.Subscriptions ??= [];
                 snapshot.Settings ??= new AppSettings();
+                snapshot.Settings = SettingsCodec.Read(SettingsCodec.Write(snapshot.Settings));
+                AndroidSnapshotValidator.Validate(snapshot);
                 return snapshot;
             }
             finally
@@ -247,6 +249,7 @@ public sealed class SecureProfileStore
     public async Task SaveAsync(AppSnapshot snapshot, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        AndroidSnapshotValidator.Validate(snapshot);
         await _gate.WaitAsync(cancellationToken);
         try
         {
@@ -374,6 +377,12 @@ public sealed class SecureProfileStore
 
     private async Task RestoreSnapshotUnderLockAsync(AppSnapshot snapshot, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        snapshot.Nodes ??= [];
+        snapshot.Subscriptions ??= [];
+        snapshot.Settings ??= new AppSettings();
+        snapshot.Settings = SettingsCodec.Read(SettingsCodec.Write(snapshot.Settings));
+        AndroidSnapshotValidator.Validate(snapshot);
         var transaction = Path.Combine(DataDirectory, "restore.in-progress");
         var committed = Path.Combine(DataDirectory, "restore.committed");
         var keyNew = KeyPath + ".restore-new";

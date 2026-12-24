@@ -111,6 +111,9 @@ public sealed class SingBoxEngine : IAsyncDisposable
                 await _killSwitch.EnableOrUpdateAsync(profile, settings, cancellationToken).ConfigureAwait(false);
 
             await StopInternalAsync();
+
+            await _killSwitch.WaitForTunInterfaceGoneAsync(
+                SingBoxConfigBuilder.TunInterfaceName, TimeSpan.FromSeconds(6), cancellationToken).ConfigureAwait(false);
             _stopping = false;
             var startInfo = new ProcessStartInfo
             {
@@ -149,19 +152,42 @@ public sealed class SingBoxEngine : IAsyncDisposable
                 throw;
             }
 
-            await Task.Delay(1200, cancellationToken);
-            if (process.HasExited)
-                throw new InvalidOperationException("sing-box завершился при запуске. " + ShortOutput(ReadRecentLog()));
+            var tunReadyDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(20);
+            var tunReady = false;
+            while (DateTimeOffset.UtcNow < tunReadyDeadline)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (process.HasExited)
+                    throw new InvalidOperationException("sing-box завершился при создании TUN. " + ShortOutput(ReadRecentLog()));
+                try
+                {
+                    await _killSwitch.WaitForTunInterfaceAvailableAsync(
+                        SingBoxConfigBuilder.TunInterfaceName, TimeSpan.FromMilliseconds(300), cancellationToken).ConfigureAwait(false);
+                    tunReady = true;
+                    break;
+                }
+                catch (TimeoutException) { }
+            }
+            if (!tunReady)
+                throw new TimeoutException("sing-box запущен, но Windows не создала TUN-адаптер TornexVPN за 20 секунд. Проверьте драйвер и журнал ядра.");
             if (settings.KillSwitchEnabled)
-                await _killSwitch.WaitForTunInterfaceAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-            SetStatus(new EngineStatus(TunnelState.Running, "Ядро запущено; проверяем доступность интернета", DateTimeOffset.UtcNow));
+                await _killSwitch.WaitForTunInterfaceAsync(SingBoxConfigBuilder.TunInterfaceName, TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+
+            if (process.HasExited)
+                throw new InvalidOperationException("sing-box завершился сразу после создания TUN. " + ShortOutput(ReadRecentLog()));
+
+            SetStatus(new EngineStatus(TunnelState.Running, "TUN активен; проверяем доступность интернета", DateTimeOffset.UtcNow));
             _ = VerifyTrafficAsync(cancellationToken);
         }
         catch (Exception ex)
         {
-            // A failed start must not leave a half-started core owning the TUN adapter.
-            await StopInternalAsync();
-            SetStatus(new EngineStatus(TunnelState.Failed, ex.Message));
+            var failureMessage = ex.Message;
+            try { await StopInternalAsync().ConfigureAwait(false); }
+            catch (Exception cleanupError)
+            {
+                failureMessage += " Очистка TUN также завершилась ошибкой: " + cleanupError.Message;
+            }
+            SetStatus(new EngineStatus(TunnelState.Failed, failureMessage));
             throw;
         }
         finally { _gate.Release(); }
@@ -182,10 +208,18 @@ public sealed class SingBoxEngine : IAsyncDisposable
                 throw new InvalidOperationException("Приостановить можно только активное VPN-подключение.");
 
             _stopping = true;
-            await StopInternalAsync().ConfigureAwait(false);
-            Traffic?.Dispose();
-            Traffic = null;
-            SetStatus(new EngineStatus(TunnelState.Paused, "VPN приостановлен. Выберите «Возобновить», чтобы восстановить туннель."));
+            try
+            {
+                await StopInternalAsync().ConfigureAwait(false);
+                Traffic?.Dispose();
+                Traffic = null;
+                SetStatus(new EngineStatus(TunnelState.Paused, "VPN приостановлен. Выберите «Возобновить», чтобы восстановить туннель."));
+            }
+            catch (Exception ex)
+            {
+                SetStatus(new EngineStatus(TunnelState.Failed, "Не удалось полностью остановить VPN перед паузой: " + ex.Message));
+                throw;
+            }
         }
         finally { _gate.Release(); }
     }
@@ -209,6 +243,11 @@ public sealed class SingBoxEngine : IAsyncDisposable
         await ConnectAsync(profile, settings, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Waits until Windows has torn down the TUN device after disconnection.</summary>
+    public Task WaitForTunInterfaceGoneAsync(TimeSpan? timeout = null, CancellationToken cancellationToken = default) =>
+        _killSwitch.WaitForTunInterfaceGoneAsync(
+            SingBoxConfigBuilder.TunInterfaceName, timeout ?? TimeSpan.FromSeconds(6), cancellationToken);
+
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken);
@@ -216,9 +255,19 @@ public sealed class SingBoxEngine : IAsyncDisposable
         {
             _activeProfile = null;
             _activeSettings = null;
-            await StopInternalAsync();
-            if (_killSwitch.IsActive) await _killSwitch.ClearProfileEndpointPermitsAsync(cancellationToken).ConfigureAwait(false);
-            SetStatus(EngineStatus.Offline);
+            try
+            {
+                await StopInternalAsync();
+                if (_killSwitch.IsActive) await _killSwitch.ClearProfileEndpointPermitsAsync(cancellationToken).ConfigureAwait(false);
+                Traffic?.Dispose();
+                Traffic = null;
+                SetStatus(EngineStatus.Offline);
+            }
+            catch (Exception ex)
+            {
+                SetStatus(new EngineStatus(TunnelState.Failed, "Не удалось полностью отключить VPN: " + ex.Message));
+                throw;
+            }
         }
         finally { _gate.Release(); }
     }
@@ -315,14 +364,26 @@ public sealed class SingBoxEngine : IAsyncDisposable
                 if (!process.HasExited)
                 {
                     process.Kill(entireProcessTree: true);
-                    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8)).ConfigureAwait(false);
                 }
             }
-            catch { }
-            finally { process.Dispose(); }
+            catch (Exception ex)
+            {
+                var exited = false;
+                try { exited = process.HasExited; } catch { }
+                if (!exited)
+                {
+                    _process = process;
+                    throw new InvalidOperationException("Не удалось завершить процесс sing-box. TUN не будет объявлен отключённым.", ex);
+                }
+            }
+            if (process.HasExited) process.Dispose();
         }
         if (_killSwitch.IsActive)
             await _killSwitch.RemoveTunInterfacePermitAsync().ConfigureAwait(false);
+
+        await _killSwitch.WaitForTunInterfaceGoneAsync(
+            SingBoxConfigBuilder.TunInterfaceName, TimeSpan.FromSeconds(6), CancellationToken.None).ConfigureAwait(false);
     }
 
     private async Task<(int ExitCode, string Output)> RunOneShotAsync(string command, IReadOnlyList<string> args, CancellationToken ct)

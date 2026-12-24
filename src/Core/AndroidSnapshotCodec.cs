@@ -148,7 +148,6 @@ public static class AndroidSnapshotCodec
 
         var settings = DeserializeSettings(root["settings"] as JsonObject ?? new JsonObject());
         var selectedId = ReadNullableString(root, "selectedNodeId");
-        if (selectedId is not null && nodes.All(node => node.Id != selectedId)) selectedId = null;
         return new AppSnapshot { Nodes = nodes, Subscriptions = subscriptions, Settings = settings, SelectedNodeId = selectedId };
     }
 

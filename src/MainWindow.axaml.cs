@@ -1,10 +1,11 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.ComponentModel;
 using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using Avalonia;
@@ -25,6 +26,26 @@ namespace TornexVPN.Desktop;
 
 public sealed partial class MainWindow : Window
 {
+    private sealed class VpnRouteUnavailableException : InvalidOperationException
+    {
+        public VpnRouteUnavailableException(string message) : base(message) { }
+    }
+
+    private sealed record ServerNodeCardView(
+        Border Root,
+        TextBlock Name,
+        Border SelectedMark,
+        ContentControl PingHost,
+        Border FocusedPill,
+        TextBlock Endpoint,
+        Border TunnelLatencyPill,
+        TextBlock TunnelLatencyText,
+        TextBlock ProbeStatus,
+        TextBlock Activity,
+        TextBlock FavoriteGlyph,
+        Control Spinner,
+        Control ProbeButton);
+
     private static Color Bg => Nx.Bg;
     private static Color Surface => Nx.Surface;
     private static Color SurfaceHigh => Nx.SurfaceHigh;
@@ -48,6 +69,8 @@ public sealed partial class MainWindow : Window
     private int _expiryNotificationCheckRunning;
     private DateTimeOffset _lastAutoRefreshCheckUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastHistorySampleUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastTunnelLatencySampleUtc = DateTimeOffset.MinValue;
+    private long? _vpnLatencyMs;
     private long _lastTrafficReceivedBytes, _lastTrafficSentBytes;
     private long _pendingHistoryReceiveBytes, _pendingHistorySendBytes;
     private long _sessionReceivedBytes, _sessionSentBytes;
@@ -57,12 +80,33 @@ public sealed partial class MainWindow : Window
     private string? _storeImportingUrl;
     private bool _bulkProbeRunning;
     private bool _bulkRefreshRunning;
+    private readonly HashSet<string> _bulkProbeNodeIds = new(StringComparer.Ordinal);
     private int _bulkProbeComplete, _bulkProbeTotal;
     private int _bulkRefreshComplete, _bulkRefreshTotal;
     private readonly Dictionary<string, DateTimeOffset> _subscriptionRetryAfter = new(StringComparer.Ordinal);
     private ProgressBar? _bulkProgressBar;
     private TextBlock? _bulkProgressLabel;
-    private readonly AppSnapshot _snapshot;
+    private ContentControl? _serverBulkProgressHost;
+    private Control? _serverBulkProbeButton;
+    private readonly Dictionary<string, ContentControl> _serverNodeCardHosts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ServerNodeCardView> _serverNodeCardViews = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long?> _serverNodeCardPingValues = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _serverNodeCardPingModes = new(StringComparer.Ordinal);
+    private string? _connectingNodeId;
+    private TextBlock? _statsConnectionStatus;
+    private TextBlock? _statsConnectionDuration;
+    private TextBlock? _statsReceiveRate;
+    private TextBlock? _statsSendRate;
+    private TextBlock? _statsReceivedTotal;
+    private TextBlock? _statsSentTotal;
+    private TextBlock? _statsProxyReceived;
+    private TextBlock? _statsProxySent;
+    private TextBlock? _statsDirectReceived;
+    private TextBlock? _statsDirectSent;
+    private Control? _statsBreakdownHint;
+    private StackPanel? _statisticsHistoryHost;
+    private AppSnapshot _snapshot;
+    private AppSettings? _lastSavedSettings;
     private readonly StackPanel _pageHost = new() { Spacing = 16 };
     private readonly StackPanel _navHost = new() { Spacing = 8 };
     private readonly TextBlock _globalStatus = new() { FontSize = Nx.ScaleFont(11), FontWeight = FontWeight.SemiBold };
@@ -91,7 +135,12 @@ public sealed partial class MainWindow : Window
     private string? _focusedSubscriptionId;
     private readonly Dictionary<string, string> _probeSummaries = new(StringComparer.Ordinal);
     private string? _tunnelProbeResult;
+    private bool _animatePageContent;
+    private Button? _tunnelProbeButton;
+    private TextBlock? _tunnelProbeButtonLabel;
+    private TextBlock? _tunnelProbeResultText;
     private int _autoSelectProgress, _autoSelectTotal;
+    private string? _autoSelectCurrentNodeId;
     private static readonly (string Id, string Label, string Icon)[] NavItems =
     [
         ("home", "Главная", Nx.Icons.Home), ("servers", "Серверы", Nx.Icons.Public), ("store", "Магазин", Nx.Icons.Store),
@@ -103,6 +152,7 @@ public sealed partial class MainWindow : Window
     private bool _busy;
     private bool _windowActive = true;
     private bool _pingOnLaunchTriggered;
+    private bool _autoPingStartupTriggered;
     private string? _startupError;
     private string? _killSwitchError;
     private TrayIcon? _trayIcon;
@@ -143,6 +193,7 @@ public sealed partial class MainWindow : Window
         _engine = engine;
         StartupLog.Write("MainWindow: SingBoxEngine назначен.");
         _snapshot = snapshot;
+        _lastSavedSettings = snapshot.Settings.Clone();
         _startupError = startupError;
         _collapsedSubscriptions.UnionWith(snapshot.Settings.CollapsedSubscriptionIds ?? []);
         _page = snapshot.Settings.WindowsLastVisitedPage is "home" or "servers" or "store" or "routes" or "settings"
@@ -322,12 +373,12 @@ public sealed partial class MainWindow : Window
 
         await RefreshSubscriptionsOnLaunchAsync();
 
-        if (!_pingOnLaunchTriggered && settings.PingOnLaunch)
+        if (!_autoPingStartupTriggered && (settings.AutoPingServers || settings.PingOnLaunch))
         {
-            _pingOnLaunchTriggered = true;
-            var hasActiveNodes = GetActiveNodes().Count > 0;
-            if (hasActiveNodes)
-                await ProbeAllServersAsync(showCompletion: false);
+            _autoPingStartupTriggered = true;
+            _pingOnLaunchTriggered |= settings.PingOnLaunch;
+            if (GetActiveNodes().Count > 0)
+                await ProbeAllServersAsync(showCompletion: false, sortByPingOnCompletion: false);
         }
 
         if (!settings.KillSwitchEnabled && settings.AutoConnectOnLaunch && GetConnectionTarget() is not null)
@@ -699,8 +750,21 @@ public sealed partial class MainWindow : Window
             try
             {
                 _home?.Tick();
+                UpdateStatisticsUi();
                 if (_engineStatus.State == TunnelState.Running && _engine.Traffic is { } monitor)
                 {
+                    var now = DateTimeOffset.UtcNow;
+                    if (now - _lastTunnelLatencySampleUtc >= TimeSpan.FromSeconds(5))
+                    {
+                        _lastTunnelLatencySampleUtc = now;
+                        var latency = await monitor.SampleLatencyAsync();
+                        if (latency != _vpnLatencyMs)
+                        {
+                            _vpnLatencyMs = latency;
+                            UpdateVisibleConnectionState();
+                        }
+                    }
+
                     var sample = await monitor.SampleAsync();
                     if (sample is not null)
                     {
@@ -724,19 +788,19 @@ public sealed partial class MainWindow : Window
                             ReceiveBytesPerSecond = sample.ReceiveBytesPerSecond, SendBytesPerSecond = sample.SendBytesPerSecond
                         });
 
-                        var now = DateTimeOffset.UtcNow;
-                        if (now - _lastHistorySampleUtc >= TimeSpan.FromMinutes(5))
+                        var historySampleAt = DateTimeOffset.UtcNow;
+                        if (historySampleAt - _lastHistorySampleUtc >= TimeSpan.FromMinutes(5))
                         {
                             await _history.AppendSampleAsync(new TrafficHistorySample
                             {
-                                At = now, ReceivedBytes = _pendingHistoryReceiveBytes, SentBytes = _pendingHistorySendBytes,
+                                At = historySampleAt, ReceivedBytes = _pendingHistoryReceiveBytes, SentBytes = _pendingHistorySendBytes,
                                 ReceiveBytesPerSecond = sample.ReceiveBytesPerSecond, SendBytesPerSecond = sample.SendBytesPerSecond
                             });
                             _pendingHistoryReceiveBytes = 0;
                             _pendingHistorySendBytes = 0;
-                            _lastHistorySampleUtc = now;
+                            _lastHistorySampleUtc = historySampleAt;
                             _historySnapshot = await _history.LoadAsync();
-                            if (_page == "settings" && _settingsSection == "statistics") RenderCurrentPage();
+                            RefreshStatisticsHistoryContent();
                         }
                     }
                 }
@@ -959,6 +1023,8 @@ public sealed partial class MainWindow : Window
 
     private void Navigate(string page)
     {
+        var pageChanged = !string.Equals(_page, page, StringComparison.Ordinal);
+        _animatePageContent = pageChanged;
         StartupLog.Write($"NAV[00] вход: page='{page}', current='{_page}', nodes={_snapshot.Nodes?.Count ?? -1}, subscriptions={_snapshot.Subscriptions?.Count ?? -1}.");
         CaptureCurrentPageUiState();
         if (_page == "servers" && page != "servers")
@@ -1039,7 +1105,7 @@ public sealed partial class MainWindow : Window
             StartupLog.Write($"NAV[09] RebuildNav вход ({page}).");
             RebuildNav();
             StartupLog.Write($"NAV[10] RebuildNav выход ({page}).");
-            if (_contentHost.Child is { } pageContent) Nx.AnimateIn(pageContent, 230, 9);
+            if (pageChanged && _contentHost.Child is { } pageContent) Nx.AnimateIn(pageContent, 300, 0);
             RestorePageUiState(page);
             if (_snapshotLoaded) _ = SaveSnapshotAsync();
             StartupLog.Write($"Navigate: раздел '{page}' построен с плавным появлением.");
@@ -1082,13 +1148,16 @@ public sealed partial class MainWindow : Window
 
     private HomeContext CreateHomeContext()
     {
-        var selected = SelectedNode();
+        var selected = _autoSelectCurrentNodeId is { } currentId
+            ? _snapshot.Nodes.FirstOrDefault(node => node.Id == currentId) ?? SelectedNode()
+            : SelectedNode();
         return new HomeContext
         {
             Snapshot = _snapshot,
             Status = _engineStatus,
             Message = _engineStatus.Message,
-            DisplayNodeId = null,
+            DisplayNodeId = _autoSelectCurrentNodeId,
+            LatencyMs = _vpnLatencyMs,
             ProbeSummary = selected is null ? null : _probeSummaries.GetValueOrDefault(selected.Id) ?? selected.LastProbeStatus,
             SelectedPingMs = selected?.LastLatencyMs,
             SelectedTunnelPingMs = selected?.LastTunnelLatencyMs,
@@ -1096,11 +1165,12 @@ public sealed partial class MainWindow : Window
             AutoSelectRunning = _autoSelectRunning,
             AutoSelectProgress = _autoSelectProgress,
             AutoSelectTotal = _autoSelectTotal,
-            AutoSelectAvailable = GetActiveNodes().Count > 0,
+            AutoSelectAvailable = GetActiveNodes().Count > 0 && !_busy && !_bulkProbeRunning && !_bulkRefreshRunning && !_probeRunning,
             ScrollLongNames = _snapshot.Settings.ScrollLongNames,
             ConnectionStyle = _snapshot.Settings.ConnectionStyle,
             PinConnectionButton = _snapshot.Settings.PinConnectionButton,
             ShowMemoryMonitor = _snapshot.Settings.ShowMemoryMonitor,
+            IsBusy = _busy,
             ForceCompact = _homeCompact,
             OnConnect = () => _ = ToggleConnectionAsync(),
             OnAutoSelect = () => _ = AutoSelectServerAsync(),
@@ -1112,6 +1182,52 @@ public sealed partial class MainWindow : Window
             OnProbeSelected = () => _ = ProbeSelectedAsync(),
             OnExportSelected = () => _ = ExportSelectedConfigAsync()
         };
+    }
+
+    private void UpdateVisibleConnectionState()
+    {
+        if (_page == "home" && _home is not null)
+        {
+            _home.UpdateContext(CreateHomeContext());
+            _contentHost.Background = Nx.AccentWash(_home.Accent);
+            return;
+        }
+
+        if (_page == "servers")
+        {
+            if (_connectingNodeId is { } connectingId) UpdateServerNodeCard(connectingId);
+            if (_autoSelectCurrentNodeId is { } autoSelectId) UpdateServerNodeCard(autoSelectId);
+            if (_probeNodeId is { } probeId) UpdateServerNodeCard(probeId);
+            foreach (var probingId in _bulkProbeNodeIds) UpdateServerNodeCard(probingId);
+            return;
+        }
+
+        if (_page == "settings" && _settingsSection == "statistics")
+            UpdateStatisticsUi();
+    }
+
+    /// <summary>Refreshes snapshot-backed content after profile/subscription data changes, not on every VPN event.</summary>
+    private void RefreshVisibleSnapshotData()
+    {
+        if (_page == "home")
+        {
+            var scrollOffset = _home?.ScrollOffset ?? 0;
+            var nextHome = new NxHome(CreateHomeContext());
+            var nextView = nextHome.Build();
+            _home = nextHome;
+            _contentHost.Child = nextView;
+            _contentHost.Background = Nx.AccentWash(nextHome.Accent);
+            nextHome.RestoreScrollOffset(scrollOffset);
+            return;
+        }
+
+        if (_page == "servers")
+            RenderCurrentPage();
+        else if (_page == "settings" && _settingsSection == "statistics")
+        {
+            UpdateStatisticsUi();
+            RefreshStatisticsHistoryContent();
+        }
     }
 
     private void OpenServersFromHome(NodeProfile? node, string? subscriptionId)
@@ -1143,7 +1259,8 @@ public sealed partial class MainWindow : Window
         if (_probeRunning) return;
         _probeRunning = true;
         _probeNodeId = node.Id;
-        RenderCurrentPage();
+        if (_page == "servers") UpdateServerNodeCard(node.Id);
+        else UpdateVisibleConnectionState();
         try
         {
             if (_engineStatus.State == TunnelState.Running)
@@ -1180,7 +1297,8 @@ public sealed partial class MainWindow : Window
         {
             _probeRunning = false;
             _probeNodeId = null;
-            RenderCurrentPage();
+            if (_page == "servers") UpdateServerNodeCard(node.Id);
+            else UpdateVisibleConnectionState();
         }
     }
 
@@ -1192,7 +1310,16 @@ public sealed partial class MainWindow : Window
             currentProcess,
             "TornexVPN.exe"
         };
-        var selected = settings.SelectedPackages;
+        var selected = settings.WindowsSelectedProcessNames;
+        var directProcesses = RoutingPolicyCompiler.NormalizeProcessNames(settings.DirectProcessNames);
+        var proxyProcesses = RoutingPolicyCompiler.NormalizeProcessNames(settings.ProxyProcessNames);
+        var blockedProcesses = RoutingPolicyCompiler.NormalizeProcessNames(settings.BlockedProcessNames);
+        if (blockedProcesses.Any(names.Contains))
+            throw new InvalidOperationException("Проверка через VPN невозможна: TornexVPN.exe находится в списке процессов, которым запрещён трафик.");
+        if (directProcesses.Any(names.Contains))
+            throw new InvalidOperationException("Проверка через VPN невозможна: TornexVPN.exe направляется напрямую. Уберите его из списка «Напрямую · процессы».");
+        if (proxyProcesses.Any(names.Contains)) return;
+
         switch (RoutingPolicyCompiler.NormalizeMode(settings.RoutingMode))
         {
             case RoutingPolicyCompiler.ModeInclude when !selected.Any(names.Contains):
@@ -1217,6 +1344,169 @@ public sealed partial class MainWindow : Window
     {
         "HYSTERIA", "HYSTERIA2", "HY2", "TUIC", "WIREGUARD"
     };
+
+    private sealed record PhysicalProbeBinding(IPAddress LocalAddress, string InterfaceName, int InterfaceIndex);
+
+    /// <summary>
+    /// Mirrors Android's physicalNetworkForEndpointProbe(): bulk server checks must
+    /// leave through the physical adapter even while the selected VPN owns the
+    /// system default route. A process-local socket bind prevents a probe from being
+    /// sent back into the active Tornex TUN and measuring the wrong path.
+    /// </summary>
+    private async Task<(long? Milliseconds, string Summary)> ProbeNodeForCurrentNetworkAsync(NodeProfile node, AppSettings settings)
+    {
+        if (_engineStatus.State != TunnelState.Running || UdpOnlyProbeProtocols.Contains(node.Protocol))
+            return await ProbeNodeAsync(node, settings);
+
+        if (string.IsNullOrWhiteSpace(node.Host)) return (null, "У профиля нет адреса сервера");
+        if (node.Port is < 1 or > 65535) return (null, "Некорректный порт сервера");
+
+        var timeoutMs = Math.Clamp(settings.PingTimeoutSeconds, 3, 30) * 1000;
+        using var dnsTimeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs));
+        await using var temporaryWfpPermit = _engine.KillSwitchIsActive
+            ? await _engine.AllowTemporaryProbeEndpointsAsync(node, settings, dnsTimeout.Token)
+            : null;
+
+        PhysicalNetworkDnsResolver.Result dnsResolution;
+        var dnsStarted = Stopwatch.GetTimestamp();
+        try
+        {
+            dnsResolution = await PhysicalNetworkDnsResolver.ResolveAsync(
+                node.Host, dnsTimeout.Token, allowSystemFallback: false);
+        }
+        catch (OperationCanceledException)
+        {
+            return (null, $"DNS-проверка физической сети превысила тайм-аут {timeoutMs} мс.");
+        }
+        catch (Exception ex) when (ex is SocketException or InvalidOperationException or ArgumentException)
+        {
+            return (null, "Не удалось разрешить DNS-имя сервера через физическую сеть: " + ex.Message);
+        }
+        var dnsElapsed = Math.Max(1, (long)Stopwatch.GetElapsedTime(dnsStarted).TotalMilliseconds);
+        if (dnsResolution.Addresses.Length == 0) return (null, "DNS не вернул IP-адрес сервера");
+
+        var triedAnyInterface = false;
+        Exception? lastError = null;
+        foreach (var address in dnsResolution.Addresses
+                     .OrderByDescending(x => x.AddressFamily == AddressFamily.InterNetwork))
+        {
+            var bindings = FindPhysicalProbeBindings(
+                address.AddressFamily,
+                preferredInterfaceId: dnsResolution.InterfaceId,
+                destination: address,
+                strictPreferredInterface: !dnsResolution.UsedSystemFallback && dnsResolution.InterfaceId is not null);
+            foreach (var binding in bindings)
+            {
+                triedAnyInterface = true;
+                using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+                {
+                    NoDelay = true
+                };
+                try
+                {
+                    socket.Bind(new IPEndPoint(binding.LocalAddress, 0));
+                    var interfaceOption = BitConverter.GetBytes(address.AddressFamily == AddressFamily.InterNetwork
+                        ? IPAddress.HostToNetworkOrder(binding.InterfaceIndex)
+                        : binding.InterfaceIndex);
+                    socket.SetRawSocketOption(
+                        address.AddressFamily == AddressFamily.InterNetwork ? 0 : 41,
+                        31,
+                        interfaceOption);
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs));
+                    var started = Stopwatch.GetTimestamp();
+                    await socket.ConnectAsync(new IPEndPoint(address, node.Port), timeout.Token);
+                    var elapsed = Math.Max(1, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                    return (elapsed,
+                        $"TCP endpoint {elapsed} мс · физическая сеть {binding.InterfaceName} · DNS {dnsElapsed} мс · {address}");
+                }
+                catch (Exception ex) when (ex is SocketException or OperationCanceledException or ObjectDisposedException)
+                {
+                    lastError = ex;
+                }
+            }
+        }
+
+        if (lastError is not null)
+        {
+            var detail = lastError is OperationCanceledException ? $"тайм-аут {timeoutMs} мс" : lastError.Message;
+            return (null, "Физическая endpoint-проверка не прошла: " + detail);
+        }
+
+        return (null, triedAnyInterface
+            ? "Физическая endpoint-проверка не прошла: адрес сервера не поддерживается доступными интерфейсами."
+            : "Не удалось определить физический сетевой интерфейс с подходящим адресом и шлюзом; проверка через VPN не подменяется.");
+    }
+
+    private static IReadOnlyList<PhysicalProbeBinding> FindPhysicalProbeBindings(
+        AddressFamily family,
+        string? preferredInterfaceId = null,
+        IPAddress? destination = null,
+        bool strictPreferredInterface = false)
+    {
+        if (!OperatingSystem.IsWindows()) return [];
+        try
+        {
+            uint bestInterfaceIndex = 0;
+            var bestRouteAvailable = destination is not null &&
+                PhysicalNetworkDnsResolver.TryGetBestInterfaceIndex(destination, out bestInterfaceIndex);
+            var candidates = new List<(PhysicalProbeBinding Binding, int PreferredPriority, int RoutePriority, int TypePriority)>();
+
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up ||
+                    adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
+                    adapter.Name.Equals(SingBoxConfigBuilder.TunInterfaceName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (strictPreferredInterface &&
+                    !string.Equals(adapter.Id, preferredInterfaceId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                IPInterfaceProperties properties;
+                try { properties = adapter.GetIPProperties(); }
+                catch (NetworkInformationException) { continue; }
+
+                var hasGateway = properties.GatewayAddresses.Any(gateway =>
+                    gateway.Address.AddressFamily == family &&
+                    !IPAddress.Any.Equals(gateway.Address) &&
+                    !IPAddress.IPv6Any.Equals(gateway.Address));
+                if (!hasGateway) continue;
+
+                var interfaceIndex = family == AddressFamily.InterNetwork
+                    ? properties.GetIPv4Properties()?.Index ?? 0
+                    : properties.GetIPv6Properties()?.Index ?? 0;
+                if (interfaceIndex <= 0) continue;
+
+                var localAddress = properties.UnicastAddresses
+                    .Select(item => item.Address)
+                    .FirstOrDefault(address => address.AddressFamily == family &&
+                        !IPAddress.IsLoopback(address) &&
+                        (family != AddressFamily.InterNetworkV6 || !address.IsIPv6LinkLocal));
+                if (localAddress is null) continue;
+
+                var type = adapter.NetworkInterfaceType.ToString();
+                var typePriority = adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ? 0
+                    : adapter.NetworkInterfaceType == NetworkInterfaceType.Ethernet ? 1
+                    : type.StartsWith("Wwan", StringComparison.OrdinalIgnoreCase) ? 2 : 3;
+                var routePriority = bestRouteAvailable
+                    ? interfaceIndex == bestInterfaceIndex ? 0 : 1
+                    : 2;
+                var preferredPriority = preferredInterfaceId is null ||
+                    string.Equals(adapter.Id, preferredInterfaceId, StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+                candidates.Add((new PhysicalProbeBinding(localAddress, adapter.Name, interfaceIndex),
+                    preferredPriority, routePriority, typePriority));
+            }
+
+            return candidates
+                .OrderBy(item => item.PreferredPriority)
+                .ThenBy(item => item.RoutePriority)
+                .ThenBy(item => item.TypePriority)
+                .Select(item => item.Binding)
+                .ToArray();
+        }
+        catch (NetworkInformationException) { return []; }
+        catch (PlatformNotSupportedException) { return []; }
+    }
 
     private async Task<(long? Milliseconds, string Summary)> ProbeNodeAsync(NodeProfile node, AppSettings settings)
     {
@@ -1272,35 +1562,57 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { return (null, "TCP недоступен: " + ex.Message); }
     }
 
+    private void UpdateTunnelProbeUi()
+    {
+        if (_tunnelProbeButtonLabel is not null)
+            _tunnelProbeButtonLabel.Text = _tunnelProbeRunning ? "Проверяем…" : "Проверить активный туннель";
+        if (_tunnelProbeButton is not null)
+            _tunnelProbeButton.IsEnabled = !_tunnelProbeRunning;
+        if (_tunnelProbeResultText is not null)
+        {
+            _tunnelProbeResultText.Text = _tunnelProbeResult ?? string.Empty;
+            _tunnelProbeResultText.Foreground = Brush(
+                !string.IsNullOrWhiteSpace(_tunnelProbeResult) && _tunnelProbeResult.StartsWith("Ошибка", StringComparison.OrdinalIgnoreCase)
+                    ? Nx.Red : Nx.Green);
+            _tunnelProbeResultText.IsVisible = !string.IsNullOrWhiteSpace(_tunnelProbeResult);
+        }
+    }
+
     private async Task ProbeCurrentTunnelAsync()
     {
         if (_tunnelProbeRunning) return;
         if (_engineStatus.State != TunnelState.Running)
         {
             _tunnelProbeResult = "Ошибка: сначала подключите Tornex VPN.";
-            RenderCurrentPage();
+            UpdateTunnelProbeUi();
             return;
         }
         var settings = _snapshot.Settings;
         if (settings.PingMethod is not ("proxy_get" or "proxy_head"))
         {
             _tunnelProbeResult = "Выберите Proxy GET или Proxy HEAD в типе проверки.";
-            RenderCurrentPage();
+            UpdateTunnelProbeUi();
             return;
         }
 
         _tunnelProbeRunning = true;
         _tunnelProbeResult = null;
-        RenderCurrentPage();
+        UpdateTunnelProbeUi();
         try
         {
+            EnsureTornexProcessIsRouted(settings);
+            await WaitForTornexDefaultRouteAsync(TimeSpan.FromSeconds(5));
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Clamp(settings.PingTimeoutSeconds, 3, 30)));
             var elapsed = await ProbeCurrentTunnelHttpAsync(settings, cts.Token);
             var method = settings.PingMethod == "proxy_head" ? "HEAD" : "GET";
             _tunnelProbeResult = $"{method} через активный туннель: {elapsed} мс";
         }
         catch (Exception ex) { _tunnelProbeResult = "Ошибка HTTP ping: " + ex.Message; }
-        finally { _tunnelProbeRunning = false; RenderCurrentPage(); }
+        finally
+        {
+            _tunnelProbeRunning = false;
+            UpdateTunnelProbeUi();
+        }
     }
 
     private static async Task<long> ProbeCurrentTunnelHttpAsync(AppSettings settings, CancellationToken cancellationToken)
@@ -1378,21 +1690,24 @@ public sealed partial class MainWindow : Window
             enabled: _snapshot.Nodes.Count > 0 && !_bulkProbeRunning && !_bulkRefreshRunning,
             loading: _bulkProbeRunning);
         probe.HorizontalAlignment = HorizontalAlignment.Stretch;
+        _serverBulkProbeButton = probe;
         _pageHost.Children.Add(probe);
 
-        if (_bulkProbeRunning || _bulkRefreshRunning)
+        var progress = new StackPanel { Spacing = 6 };
+        var complete = _bulkRefreshRunning ? _bulkRefreshComplete : _bulkProbeComplete;
+        var total = _bulkRefreshRunning ? _bulkRefreshTotal : _bulkProbeTotal;
+        var caption = _bulkRefreshRunning ? "Обновлено подписок" : "Проверено серверов";
+        _bulkProgressLabel = Nx.Label($"{caption}: {complete} из {total}", 11, Nx.Muted);
+        _bulkProgressBar = new ProgressBar { Minimum = 0, Maximum = Math.Max(1, total), Value = Math.Min(complete, Math.Max(1, total)), Height = 7 };
+        progress.Children.Add(_bulkProgressLabel);
+        progress.Children.Add(_bulkProgressBar);
+        _serverBulkProgressHost = new ContentControl
         {
-            var progress = new StackPanel { Spacing = 6 };
-            var complete = _bulkRefreshRunning ? _bulkRefreshComplete : _bulkProbeComplete;
-            var total = _bulkRefreshRunning ? _bulkRefreshTotal : _bulkProbeTotal;
-            var caption = _bulkRefreshRunning ? "Обновлено подписок" : "Проверено серверов";
-            _bulkProgressLabel = Nx.Label($"{caption}: {complete} из {total}", 11, Nx.Muted);
-            _bulkProgressBar = new ProgressBar { Minimum = 0, Maximum = Math.Max(1, total), Value = complete, Height = 7 };
-            progress.Children.Add(_bulkProgressLabel);
-            progress.Children.Add(_bulkProgressBar);
-            _pageHost.Children.Add(Nx.Card(progress, padding: 12));
-        }
-        else { _bulkProgressBar = null; _bulkProgressLabel = null; }
+            Content = Nx.Card(progress, padding: 12),
+            IsVisible = _bulkProbeRunning || _bulkRefreshRunning
+        };
+        _pageHost.Children.Add(_serverBulkProgressHost);
+        UpdateServersProgressUi();
 
         var serverList = new StackPanel { Spacing = 10 };
         var search = Nx.SearchField(_serverSearch, value =>
@@ -1438,6 +1753,10 @@ public sealed partial class MainWindow : Window
     private void RenderServerList(StackPanel list)
     {
         list.Children.Clear();
+        _serverNodeCardHosts.Clear();
+        _serverNodeCardViews.Clear();
+        _serverNodeCardPingValues.Clear();
+        _serverNodeCardPingModes.Clear();
         var search = _serverSearch.Trim();
         var queryNodes = _snapshot.Nodes.Where(node => search.Length == 0 ||
             node.Name.Contains(search, StringComparison.OrdinalIgnoreCase) ||
@@ -1632,7 +1951,7 @@ public sealed partial class MainWindow : Window
             else
             {
                 foreach (var node in nodes)
-                    group.Children.Add(BuildServerNodeCard(node));
+                    group.Children.Add(CreateServerNodeCardHost(node));
             }
 
             var borderColor = _focusedSubscriptionId == subscription.Id
@@ -1640,7 +1959,7 @@ public sealed partial class MainWindow : Window
                 : subscription.Pinned ? Nx.A(Nx.Violet, 0.68) : Nx.Line;
             var subscriptionCard = Nx.Card(group, borderColor: borderColor, padding: 13);
             list.Children.Add(subscriptionCard);
-            if (animatedSubscriptionCards++ < 6) Nx.AnimateIn(subscriptionCard, 190, 5);
+            if (_animatePageContent && animatedSubscriptionCards++ < 6) Nx.AnimateIn(subscriptionCard, 190, 5);
         }
 
         if (standalone.Count > 0)
@@ -1649,16 +1968,98 @@ public sealed partial class MainWindow : Window
             var animatedStandaloneNodes = 0;
             foreach (var node in standalone)
             {
-                var nodeCard = BuildServerNodeCard(node);
+                var nodeCard = CreateServerNodeCardHost(node);
                 list.Children.Add(nodeCard);
-                if (animatedStandaloneNodes++ < 10) Nx.AnimateIn(nodeCard, 180, 4);
+                if (_animatePageContent && animatedStandaloneNodes++ < 10) Nx.AnimateIn(nodeCard, 180, 4);
             }
         }
     }
 
-    private Control BuildServerNodeCard(NodeProfile node)
+    private Control CreateServerNodeCardHost(NodeProfile node)
+    {
+        var view = BuildServerNodeCard(node);
+        var host = new ContentControl { Content = view.Root };
+        _serverNodeCardHosts[node.Id] = host;
+        _serverNodeCardViews[node.Id] = view;
+        _serverNodeCardPingValues[node.Id] = node.LastLatencyMs;
+        _serverNodeCardPingModes[node.Id] = _snapshot.Settings.PingDisplayMode;
+        return host;
+    }
+
+    private void UpdateServerNodeCard(string nodeId)
+    {
+        if (!_serverNodeCardViews.TryGetValue(nodeId, out var view)) return;
+        var node = _snapshot.Nodes.FirstOrDefault(item => item.Id == nodeId);
+        if (node is null) return;
+
+        var selected = node.Id == _snapshot.SelectedNodeId;
+        var focused = _focusedNodeId == node.Id;
+        var connecting = _busy && _connectingNodeId == node.Id;
+        var autoSelecting = _autoSelectRunning && _autoSelectCurrentNodeId == node.Id;
+        var probing = (_probeRunning && _probeNodeId == node.Id) || _bulkProbeNodeIds.Contains(node.Id);
+        var active = connecting || autoSelecting || probing;
+
+        view.Name.Text = node.Name;
+        view.SelectedMark.IsVisible = selected;
+        var pingMode = _snapshot.Settings.PingDisplayMode;
+        if (!_serverNodeCardPingValues.TryGetValue(nodeId, out var previousPing) ||
+            previousPing != node.LastLatencyMs ||
+            !_serverNodeCardPingModes.TryGetValue(nodeId, out var previousPingMode) ||
+            !string.Equals(previousPingMode, pingMode, StringComparison.Ordinal))
+        {
+            view.PingHost.Content = node.LastLatencyMs is > 0
+                ? PingIndicator(node.LastLatencyMs.Value, pingMode)
+                : null;
+            _serverNodeCardPingValues[nodeId] = node.LastLatencyMs;
+            _serverNodeCardPingModes[nodeId] = pingMode;
+        }
+        view.FocusedPill.IsVisible = focused;
+        view.Endpoint.Text = $"{node.Protocol}  ·  {node.EndpointLabel}";
+        view.TunnelLatencyPill.IsVisible = node.LastTunnelLatencyMs is > 0;
+        view.TunnelLatencyText.Text = node.LastTunnelLatencyMs is > 0
+            ? $"Через VPN · {node.LastTunnelLatencyMs} мс"
+            : string.Empty;
+        var status = _probeSummaries.GetValueOrDefault(node.Id) ?? node.LastProbeStatus;
+        view.ProbeStatus.Text = status ?? string.Empty;
+        view.ProbeStatus.Foreground = Brush(!string.IsNullOrWhiteSpace(status) && IsProbeFailure(status) ? Nx.Red : Nx.Muted);
+        view.ProbeStatus.IsVisible = !string.IsNullOrWhiteSpace(status);
+        view.Activity.Text = connecting ? "Подключение…" : autoSelecting ? "Проверяем VPN-туннель…" : probing ? "Проверяем узел…" : string.Empty;
+        view.Activity.IsVisible = active;
+        view.Spinner.IsVisible = active;
+        view.ProbeButton.IsVisible = !active;
+        view.FavoriteGlyph.Text = node.Favorite ? "★" : "☆";
+        view.FavoriteGlyph.Foreground = Brush(node.Favorite ? Nx.Amber : Nx.Muted);
+        view.Root.BorderBrush = Brush(focused ? Nx.Cyan : selected ? Nx.Violet : Nx.Line);
+    }
+
+    private void UpdateServersProgressUi()
+    {
+        var active = _bulkProbeRunning || _bulkRefreshRunning;
+        if (_serverBulkProgressHost is not null)
+            _serverBulkProgressHost.IsVisible = active;
+        if (_serverBulkProbeButton is not null)
+            _serverBulkProbeButton.IsEnabled = _snapshot.Nodes.Count > 0 && !active;
+
+        if (_bulkProgressBar is not null)
+        {
+            var total = _bulkRefreshRunning ? _bulkRefreshTotal : _bulkProbeTotal;
+            var complete = _bulkRefreshRunning ? _bulkRefreshComplete : _bulkProbeComplete;
+            _bulkProgressBar.Maximum = Math.Max(1, total);
+            _bulkProgressBar.Value = Math.Clamp(complete, 0, Math.Max(1, total));
+        }
+        if (_bulkProgressLabel is not null)
+        {
+            var caption = _bulkRefreshRunning ? "Обновлено подписок" : "Проверено серверов";
+            var complete = _bulkRefreshRunning ? _bulkRefreshComplete : _bulkProbeComplete;
+            var total = _bulkRefreshRunning ? _bulkRefreshTotal : _bulkProbeTotal;
+            _bulkProgressLabel.Text = $"{caption}: {complete} из {total}";
+        }
+    }
+
+    private ServerNodeCardView BuildServerNodeCard(NodeProfile node)
     {
         var selected = node.Id == _snapshot.SelectedNodeId;
+        var focused = _focusedNodeId == node.Id;
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), VerticalAlignment = VerticalAlignment.Center };
         var badge = Nx.ProtocolBadge(node.Protocol, 42);
         badge.VerticalAlignment = VerticalAlignment.Center;
@@ -1666,31 +2067,51 @@ public sealed partial class MainWindow : Window
 
         var info = new StackPanel { Spacing = 4, Margin = new Thickness(11, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
         var heading = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7, VerticalAlignment = VerticalAlignment.Center };
-        heading.Children.Add(Nx.Label(node.Name, 15, Nx.Text, FontWeight.SemiBold, maxLines: 1, ellipsis: true));
-        if (selected)
+        var name = Nx.Label(node.Name, 15, Nx.Text, FontWeight.SemiBold, maxLines: 1, ellipsis: true);
+        heading.Children.Add(name);
+        var selectedMark = new Border
         {
-            var selectedMark = new Border
-            {
-                Width = 18, Height = 18, CornerRadius = new CornerRadius(9),
-                Background = Nx.B(Nx.A(Nx.Violet, 0.16)),
-                Child = Nx.Label("✓", 11, Nx.Violet, FontWeight.Bold)
-            };
-            ((Control)selectedMark.Child!).HorizontalAlignment = HorizontalAlignment.Center;
-            ((Control)selectedMark.Child!).VerticalAlignment = VerticalAlignment.Center;
-            heading.Children.Add(selectedMark);
-        }
-        if (node.LastLatencyMs is > 0) heading.Children.Add(PingIndicator(node.LastLatencyMs.Value, _snapshot.Settings.PingDisplayMode));
-        if (_focusedNodeId == node.Id)
-            heading.Children.Add(Nx.Pill("ОТКРЫТ", Nx.Cyan));
+            Width = 18, Height = 18, CornerRadius = new CornerRadius(9),
+            Background = Nx.B(Nx.A(Nx.Violet, 0.16)), IsVisible = selected,
+            Child = Nx.Label("✓", 11, Nx.Violet, FontWeight.Bold)
+        };
+        ((Control)selectedMark.Child!).HorizontalAlignment = HorizontalAlignment.Center;
+        ((Control)selectedMark.Child!).VerticalAlignment = VerticalAlignment.Center;
+        heading.Children.Add(selectedMark);
+        var pingHost = new ContentControl
+        {
+            Content = node.LastLatencyMs is > 0
+                ? PingIndicator(node.LastLatencyMs.Value, _snapshot.Settings.PingDisplayMode)
+                : null
+        };
+        heading.Children.Add(pingHost);
+        var focusedPill = Nx.Pill("ОТКРЫТ", Nx.Cyan);
+        focusedPill.IsVisible = focused;
+        heading.Children.Add(focusedPill);
         info.Children.Add(heading);
-        info.Children.Add(Nx.Label($"{node.Protocol}  ·  {node.EndpointLabel}", 11, Nx.Muted, maxLines: 1, ellipsis: true));
-        if (node.LastTunnelLatencyMs is > 0)
-            info.Children.Add(Nx.Pill($"Через VPN · {node.LastTunnelLatencyMs} мс", Nx.Cyan));
+
+        var endpoint = Nx.Label($"{node.Protocol}  ·  {node.EndpointLabel}", 11, Nx.Muted, maxLines: 1, ellipsis: true);
+        info.Children.Add(endpoint);
+        var tunnelLatencyText = Nx.Label(node.LastTunnelLatencyMs is > 0 ? $"Через VPN · {node.LastTunnelLatencyMs} мс" : string.Empty, 10, Nx.Cyan, FontWeight.SemiBold);
+        var tunnelLatencyPill = Nx.Pill(string.Empty, Nx.Cyan);
+        tunnelLatencyPill.Child = tunnelLatencyText;
+        tunnelLatencyPill.IsVisible = node.LastTunnelLatencyMs is > 0;
+        info.Children.Add(tunnelLatencyPill);
         var status = _probeSummaries.GetValueOrDefault(node.Id) ?? node.LastProbeStatus;
-        if (!string.IsNullOrWhiteSpace(status))
-            info.Children.Add(Nx.Label(status, 9, IsProbeFailure(status) ? Nx.Red : Nx.Muted, maxLines: 1, ellipsis: true));
-        if (_probeRunning && _probeNodeId == node.Id)
-            info.Children.Add(Nx.Label("Проверяем узел…", 9, Nx.Amber));
+        var probeStatus = Nx.Label(status ?? string.Empty, 9,
+            !string.IsNullOrWhiteSpace(status) && IsProbeFailure(status) ? Nx.Red : Nx.Muted,
+            maxLines: 1, ellipsis: true);
+        probeStatus.IsVisible = !string.IsNullOrWhiteSpace(status);
+        info.Children.Add(probeStatus);
+
+        var connecting = _busy && _connectingNodeId == node.Id;
+        var autoSelecting = _autoSelectRunning && _autoSelectCurrentNodeId == node.Id;
+        var probing = (_bulkProbeNodeIds.Contains(node.Id)) || (_probeRunning && _probeNodeId == node.Id);
+        var active = connecting || autoSelecting || probing;
+        var activity = Nx.Label(connecting ? "Подключение…" : autoSelecting ? "Проверяем VPN-туннель…" : probing ? "Проверяем узел…" : string.Empty, 9, Nx.Amber);
+        activity.IsVisible = active;
+        info.Children.Add(activity);
+
         var infoHit = new Border { Background = Avalonia.Media.Brushes.Transparent, Child = info };
         infoHit.Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand);
         infoHit.PointerPressed += (_, e) =>
@@ -1703,17 +2124,24 @@ public sealed partial class MainWindow : Window
         grid.Children.Add(infoHit);
 
         var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
-        controls.Children.Add(MiniActionButton(node.Favorite ? "★" : "☆", () => ToggleFavorite(node), node.Favorite ? Nx.Amber : Nx.Muted));
-        if (_probeRunning && _probeNodeId == node.Id)
-            controls.Children.Add(new TornexVPN.Desktop.UI.Spinner(17, Nx.Amber) { Margin = new Thickness(5, 0), VerticalAlignment = VerticalAlignment.Center });
-        else
-            controls.Children.Add(MiniActionButton("◉", () => RunUiAction(() => ProbeNodeFromListAsync(node), "Проверка сервера"), Nx.Cyan));
+        var favorite = (Button)MiniActionButton(node.Favorite ? "★" : "☆", () => ToggleFavorite(node), node.Favorite ? Nx.Amber : Nx.Muted);
+        var favoriteGlyph = (TextBlock)favorite.Content!;
+        controls.Children.Add(favorite);
+        var spinner = new TornexVPN.Desktop.UI.Spinner(17, Nx.Amber)
+        {
+            Margin = new Thickness(5, 0), VerticalAlignment = VerticalAlignment.Center, IsVisible = active
+        };
+        controls.Children.Add(spinner);
+        var probeButton = MiniActionButton("◉", () => RunUiAction(() => ProbeNodeFromListAsync(node), "Проверка сервера"), Nx.Cyan);
+        probeButton.IsVisible = !active;
+        controls.Children.Add(probeButton);
         controls.Children.Add(MiniActionButton("⋮", () => RunUiAction(() => ShowNodeActionsAsync(node), "Управление сервером"), Nx.Muted));
         Grid.SetColumn(controls, 2);
         grid.Children.Add(controls);
 
-        var borderColor = _focusedNodeId == node.Id ? Nx.Cyan : selected ? Nx.Violet : Nx.Line;
-        return Nx.Card(grid, borderColor: borderColor, padding: 11);
+        var root = Nx.Card(grid, borderColor: focused ? Nx.Cyan : selected ? Nx.Violet : Nx.Line, padding: 11);
+        return new ServerNodeCardView(root, name, selectedMark, pingHost, focusedPill, endpoint,
+            tunnelLatencyPill, tunnelLatencyText, probeStatus, activity, favoriteGlyph, spinner, probeButton);
     }
 
     private static bool MatchesProtocolFilter(string protocolValue, string filter)
@@ -2140,11 +2568,11 @@ public sealed partial class MainWindow : Window
                     var repoCard = Nx.Card(repoStack, padding: 13);
                     repoCard.Margin = new Thickness(0, 0, 0, 2);
                     ownerStack.Children.Add(repoCard);
-                    Nx.AnimateIn(repoCard, 220, 5);
+                    if (_animatePageContent) Nx.AnimateIn(repoCard, 220, 5);
                 }
                 var ownerCard = Nx.Card(ownerStack, padding: 14);
                 _pageHost.Children.Add(ownerCard);
-                Nx.AnimateIn(ownerCard, 230, 7);
+                if (_animatePageContent) Nx.AnimateIn(ownerCard, 230, 7);
             }
         }
         else
@@ -2161,7 +2589,7 @@ public sealed partial class MainWindow : Window
                 card.Children.Add(Nx.PrimaryButton("↗  Открыть в Telegram", () => OpenExternal(offer.Url)));
                 var offerCard = Nx.Card(card, padding: 16);
                 _pageHost.Children.Add(offerCard);
-                Nx.AnimateIn(offerCard, 200, 6);
+                if (_animatePageContent) Nx.AnimateIn(offerCard, 200, 6);
             }
             _pageHost.Children.Add(Nx.Label(
                 "Покупка и условия платной услуги оформляются у стороннего поставщика. Tornex не принимает оплату и не выступает продавцом этих услуг.",
@@ -2198,10 +2626,10 @@ public sealed partial class MainWindow : Window
         if (settings.RoutingMode is "include" or "exclude")
         {
             modeCard.Children.Add(Nx.GhostButton(
-                $"Выбрать приложения · {settings.SelectedPackages.Count}",
+                $"Выбрать приложения · {settings.WindowsSelectedProcessNames.Count}",
                 () => { _ = ShowRouteAppsPickerAsync(); },
                 icon: Nx.Icons.FolderOpen));
-            if (settings.RoutingMode == "include" && settings.SelectedPackages.Count == 0)
+            if (settings.RoutingMode == "include" && settings.WindowsSelectedProcessNames.Count == 0)
                 modeCard.Children.Add(Nx.Label("Выберите хотя бы одно приложение, иначе VPN не сможет запуститься.", 11, Nx.Amber, wrap: true));
         }
         _pageHost.Children.Add(Nx.Card(modeCard, padding: 16));
@@ -2494,15 +2922,25 @@ public sealed partial class MainWindow : Window
 
     private async Task SaveSettingsAndNotify(string title, string message = "Параметры сохранены. Для активного туннеля переподключитесь, чтобы применить изменения.")
     {
-        await SaveSnapshotAsync();
-        var engineSettingsChanged = title is "DNS" or "TUN" or "Multiplex" or "TLS" or "UDP" or "VLESS" or "Прокси" or "Сеть" or "QUIC" or "Правила" or "Маршрутизация" or "Журналы";
+        var engineSettingsChanged = _lastSavedSettings is not null &&
+            VpnRuntimeConfigChanged(_lastSavedSettings, _snapshot.Settings);
+        var saved = await SaveSnapshotAsync();
+        if (!saved)
+        {
+            if (_lastSavedSettings is not null)
+            {
+                _snapshot.Settings = _lastSavedSettings.Clone();
+                RenderCurrentPage();
+            }
+            return;
+        }
         var selected = SelectedNode();
         if (engineSettingsChanged && _snapshot.Settings.RestartOnSettingsChange &&
             _engineStatus.State == TunnelState.Running && selected is not null && !_busy)
         {
             _busy = true;
             _messageLine.Text = title + ": перезапускаю туннель для применения параметров…";
-            RenderCurrentPage();
+            UpdateVisibleConnectionState();
             try
             {
                 await _engine.DisconnectAsync();
@@ -2518,7 +2956,7 @@ public sealed partial class MainWindow : Window
             finally
             {
                 _busy = false;
-                RenderCurrentPage();
+                UpdateVisibleConnectionState();
             }
             return;
         }
@@ -2526,12 +2964,78 @@ public sealed partial class MainWindow : Window
         ShowToast(title + ": " + message);
     }
 
+    private static bool VpnRuntimeConfigChanged(AppSettings previous, AppSettings current)
+    {
+        static bool ListChanged(IReadOnlyList<string> a, IReadOnlyList<string> b) => !a.SequenceEqual(b, StringComparer.Ordinal);
+        static bool RouteRulesChanged(IReadOnlyList<TrafficRouteRule> a, IReadOnlyList<TrafficRouteRule> b) =>
+            a.Count != b.Count || a.Zip(b).Any(pair =>
+                pair.First.Id != pair.Second.Id || pair.First.Name != pair.Second.Name ||
+                pair.First.Ports != pair.Second.Ports || pair.First.Network != pair.Second.Network ||
+                pair.First.Outbound != pair.Second.Outbound ||
+                ListChanged(pair.First.Domains, pair.Second.Domains) || ListChanged(pair.First.IpCidrs, pair.Second.IpCidrs));
+        static bool RuleSetsChanged(IReadOnlyList<RemoteRuleSet> a, IReadOnlyList<RemoteRuleSet> b) =>
+            a.Count != b.Count || a.Zip(b).Any(pair =>
+                pair.First.Id != pair.Second.Id || pair.First.Tag != pair.Second.Tag ||
+                pair.First.Url != pair.Second.Url || pair.First.Format != pair.Second.Format ||
+                pair.First.Outbound != pair.Second.Outbound || pair.First.Enabled != pair.Second.Enabled);
+
+        return previous.DnsMode != current.DnsMode ||
+            previous.RoutingMode != current.RoutingMode ||
+            ListChanged(previous.WindowsSelectedProcessNames, current.WindowsSelectedProcessNames) ||
+            ListChanged(previous.DirectDomains, current.DirectDomains) ||
+            ListChanged(previous.ProxyDomains, current.ProxyDomains) ||
+            ListChanged(previous.BlockedDomains, current.BlockedDomains) ||
+            previous.BypassLan != current.BypassLan || previous.SniffingEnabled != current.SniffingEnabled ||
+            previous.Mtu != current.Mtu || previous.TunIpv4Cidr != current.TunIpv4Cidr || previous.TunIpv6Cidr != current.TunIpv6Cidr ||
+            previous.DnsStrategy != current.DnsStrategy || previous.PreferIpv6 != current.PreferIpv6 ||
+            previous.MultiplexEnabled != current.MultiplexEnabled || previous.MultiplexProtocol != current.MultiplexProtocol ||
+            previous.MultiplexMaxConnections != current.MultiplexMaxConnections || previous.TlsRecordFragment != current.TlsRecordFragment ||
+            previous.TlsFragmentFallbackDelayMillis != current.TlsFragmentFallbackDelayMillis || previous.DomainStrategy != current.DomainStrategy ||
+            previous.LogLevel != current.LogLevel || RouteRulesChanged(previous.RouteRules, current.RouteRules) ||
+            RuleSetsChanged(previous.RemoteRuleSets, current.RemoteRuleSets) ||
+            previous.UseTrafficPreset != current.UseTrafficPreset || previous.TrafficPresetId != current.TrafficPresetId ||
+            previous.LatencyTestUrl != current.LatencyTestUrl || previous.LocalDnsEnabled != current.LocalDnsEnabled ||
+            previous.FakeDnsEnabled != current.FakeDnsEnabled || previous.UseImportedJsonDns != current.UseImportedJsonDns ||
+            previous.RemoteDnsProtocol != current.RemoteDnsProtocol || previous.RemoteDnsAddress != current.RemoteDnsAddress ||
+            previous.RemoteDnsServerName != current.RemoteDnsServerName || previous.BootstrapDnsAddress != current.BootstrapDnsAddress ||
+            previous.BootstrapDnsServerName != current.BootstrapDnsServerName || previous.LocalProxyEnabled != current.LocalProxyEnabled ||
+            previous.LocalProxyAllowLan != current.LocalProxyAllowLan || previous.LocalProxyAuthEnabled != current.LocalProxyAuthEnabled ||
+            previous.LocalSocksPort != current.LocalSocksPort || previous.LocalHttpPort != current.LocalHttpPort ||
+            previous.LocalProxyUsername != current.LocalProxyUsername || previous.LocalProxyPassword != current.LocalProxyPassword ||
+            previous.QuicMode != current.QuicMode || previous.BlockUdpTraffic != current.BlockUdpTraffic ||
+            ListChanged(previous.ExcludedRouteCidrs, current.ExcludedRouteCidrs) ||
+            previous.TlsFragmentMode != current.TlsFragmentMode || previous.VlessPacketEncoding != current.VlessPacketEncoding ||
+            previous.UdpFragmentEnabled != current.UdpFragmentEnabled ||
+            ListChanged(previous.DirectIpCidrs, current.DirectIpCidrs) ||
+            ListChanged(previous.BlockedIpCidrs, current.BlockedIpCidrs) ||
+            ListChanged(previous.DirectProcessNames, current.DirectProcessNames) ||
+            ListChanged(previous.ProxyProcessNames, current.ProxyProcessNames) ||
+            ListChanged(previous.BlockedProcessNames, current.BlockedProcessNames);
+    }
+
+    private static bool IsValidDnsServerName(string value) =>
+        value.Length is >= 1 and <= 253 && System.Text.RegularExpressions.Regex.IsMatch(value, "^[A-Za-z0-9.-]{1,253}$");
+
+    private static bool IsValidIpLiteral(string value, int maxLength) =>
+        value.Length is > 0 && value.Length <= maxLength && !value.Any(char.IsWhiteSpace) && IpLiteral.TryParse(value) is not null;
+
     private void BuildTrafficSettings(AppSettings settings)
     {
         var root = SettingsSection("Настройки трафика и ядра", "Параметры DNS, Windows TUN и дополнительных сетевых функций");
         var dns = new StackPanel { Spacing = 10 };
         dns.Children.Add(SectionTitle("DNS"));
-        dns.Children.Add(SettingsChoice("DNS-провайдер", ["cloudflare", "google", "quad9"], settings.DnsMode, async v => { settings.DnsMode = v; await SaveSettingsAndNotify("DNS"); }));
+        dns.Children.Add(SettingsChoice("DNS-провайдер", ["cloudflare", "google", "quad9"], settings.DnsMode, async v =>
+        {
+            settings.DnsMode = v;
+            (settings.RemoteDnsAddress, settings.RemoteDnsServerName) = v switch
+            {
+                "google" => ("8.8.8.8", "dns.google"),
+                "quad9" => ("9.9.9.9", "dns.quad9.net"),
+                _ => ("1.1.1.1", "cloudflare-dns.com")
+            };
+            await SaveSettingsAndNotify("DNS");
+            RenderCurrentPage();
+        }));
         dns.Children.Add(SettingsChoice("Протокол удалённого DNS", ["https", "tls", "quic", "h3", "udp"], settings.RemoteDnsProtocol, async v => { settings.RemoteDnsProtocol = v; await SaveSettingsAndNotify("DNS"); }));
         dns.Children.Add(SettingToggle("Предпочитать IPv6", "Использовать IPv6 как приоритет для новых DNS-запросов; ручная стратегия DNS ниже может уточнить режим.", settings.PreferIpv6, async v => { settings.PreferIpv6 = v; settings.DnsStrategy = v ? "prefer_ipv6" : "prefer_ipv4"; await SaveSettingsAndNotify("DNS"); RenderCurrentPage(); }));
         dns.Children.Add(SettingsChoice("Стратегия DNS", ["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"], settings.DnsStrategy, async v => { settings.DnsStrategy = v; settings.PreferIpv6 = v is "prefer_ipv6" or "ipv6_only"; await SaveSettingsAndNotify("DNS"); RenderCurrentPage(); }));
@@ -2548,10 +3052,34 @@ public sealed partial class MainWindow : Window
         dns.Children.Add(Nx.Label("Bootstrap DNS · server name", 11, Nx.Muted)); dns.Children.Add(bootstrapName);
         dns.Children.Add(ActionButton("Сохранить параметры DNS", async () =>
         {
-            settings.RemoteDnsAddress = remoteAddress.Text?.Trim() ?? "1.1.1.1";
-            settings.RemoteDnsServerName = remoteName.Text?.Trim() ?? "cloudflare-dns.com";
-            settings.BootstrapDnsAddress = bootstrapAddress.Text?.Trim() ?? "223.5.5.5";
-            settings.BootstrapDnsServerName = bootstrapName.Text?.Trim() ?? "dns.alidns.com";
+            var nextRemoteAddress = remoteAddress.Text?.Trim() ?? "";
+            var nextRemoteName = remoteName.Text?.Trim() ?? "";
+            var nextBootstrapAddress = bootstrapAddress.Text?.Trim() ?? "";
+            var nextBootstrapName = bootstrapName.Text?.Trim() ?? "";
+            if (!IsValidIpLiteral(nextRemoteAddress, 253))
+            {
+                await ShowMessageAsync("Некорректный DNS", "Адрес удалённого DNS должен быть корректным IPv4/IPv6-литералом без пробелов.");
+                return;
+            }
+            if (!IsValidDnsServerName(nextRemoteName))
+            {
+                await ShowMessageAsync("Некорректный DNS", "TLS-имя удалённого DNS должно содержать только латинские буквы, цифры, точку и дефис (1–253 символа).");
+                return;
+            }
+            if (!IsValidIpLiteral(nextBootstrapAddress, 64))
+            {
+                await ShowMessageAsync("Некорректный DNS", "Bootstrap DNS должен быть корректным IPv4/IPv6-литералом без пробелов.");
+                return;
+            }
+            if (!IsValidDnsServerName(nextBootstrapName))
+            {
+                await ShowMessageAsync("Некорректный DNS", "TLS-имя bootstrap DNS должно содержать только латинские буквы, цифры, точку и дефис (1–253 символа).");
+                return;
+            }
+            settings.RemoteDnsAddress = nextRemoteAddress;
+            settings.RemoteDnsServerName = nextRemoteName;
+            settings.BootstrapDnsAddress = nextBootstrapAddress;
+            settings.BootstrapDnsServerName = nextBootstrapName;
             await SaveSettingsAndNotify("DNS");
         }, true));
         root.Children.Add(Card(dns));
@@ -2631,25 +3159,10 @@ public sealed partial class MainWindow : Window
         network.Children.Add(Nx.Label("TLS fallback delay, мс", 11, Nx.Muted)); network.Children.Add(fallbackDelay);
         network.Children.Add(SettingToggle("UDP fragmentation", "Включить фрагментацию UDP там, где это поддерживает выбранный outbound.", settings.UdpFragmentEnabled, async v => { settings.UdpFragmentEnabled = v; await SaveSettingsAndNotify("UDP"); }));
         network.Children.Add(SettingsChoice("VLESS packet encoding", ["xudp", "packetaddr", "disabled"], settings.VlessPacketEncoding, async v => { settings.VlessPacketEncoding = v; await SaveSettingsAndNotify("VLESS"); }));
-        network.Children.Add(SettingToggle("Локальный SOCKS/HTTP proxy", "Поднять локальные прокси-порты вместе с TUN.", settings.LocalProxyEnabled, async v => { settings.LocalProxyEnabled = v; await SaveSettingsAndNotify("Прокси"); }));
         var socks = SettingsInput(settings.LocalSocksPort.ToString(), "10808");
         var http = SettingsInput(settings.LocalHttpPort.ToString(), "10809");
         network.Children.Add(Nx.Label("SOCKS5 порт", 11, Nx.Muted)); network.Children.Add(socks);
         network.Children.Add(Nx.Label("HTTP порт", 11, Nx.Muted)); network.Children.Add(http);
-        network.Children.Add(SettingToggle("Разрешить доступ к локальному прокси из LAN", "Открывает прокси для других устройств локальной сети. Требует включённой авторизации.", settings.LocalProxyAllowLan, async v =>
-        {
-            settings.LocalProxyAllowLan = v;
-            if (v) settings.LocalProxyAuthEnabled = true;
-            await SaveSettingsAndNotify("Прокси");
-            RenderCurrentPage();
-        }));
-        network.Children.Add(SettingToggle("Авторизация локального прокси", "Защищает SOCKS5 и HTTP proxy именем пользователя и паролем.", settings.LocalProxyAuthEnabled, async v =>
-        {
-            settings.LocalProxyAuthEnabled = v;
-            if (!v) settings.LocalProxyAllowLan = false;
-            await SaveSettingsAndNotify("Прокси");
-            RenderCurrentPage();
-        }));
         var proxyUser = SettingsInput(settings.LocalProxyUsername, "tornex");
         var proxyPassword = new TextBox
         {
@@ -2660,21 +3173,98 @@ public sealed partial class MainWindow : Window
             Background = Brush(SurfaceHigh), Foreground = Brush(Ink), BorderBrush = Brush(Line), BorderThickness = new Thickness(1),
             VerticalContentAlignment = VerticalAlignment.Center
         };
+        var proxyError = Nx.Label("", 11, Nx.Red, wrap: true);
+        var proxyEnabledToggleHost = new ContentControl();
+        var proxyLanToggleHost = new ContentControl();
+        var proxyAuthToggleHost = new ContentControl();
+        Control BuildProxyEnabledToggle() => SettingToggle("Локальный SOCKS/HTTP proxy", "Поднять локальные прокси-порты вместе с TUN.", settings.LocalProxyEnabled, async v =>
+        {
+            settings.LocalProxyEnabled = v;
+            if (!v) settings.LocalProxyAllowLan = false;
+            await SaveSettingsAndNotify("Прокси");
+            proxyLanToggleHost.Content = BuildProxyLanToggle();
+        });
+        Control BuildProxyLanToggle() => SettingToggle("Разрешить доступ к локальному прокси из LAN", "Открывает прокси для других устройств локальной сети. Требует включённой авторизации. При активном WFP Kill Switch разрешается исходящий трафик к локальным подсетям для ответов прокси.", settings.LocalProxyAllowLan, async v =>
+        {
+            settings.LocalProxyEnabled = true;
+            settings.LocalProxyAllowLan = v;
+            settings.LocalProxyAuthEnabled = true;
+            await SaveSettingsAndNotify("Прокси");
+            proxyEnabledToggleHost.Content = BuildProxyEnabledToggle();
+            proxyAuthToggleHost.Content = BuildProxyAuthToggle();
+        });
+        Control BuildProxyAuthToggle() => SettingToggle("Авторизация локального прокси", "Защищает SOCKS5 и HTTP proxy именем пользователя и паролем.", settings.LocalProxyAuthEnabled, async v =>
+        {
+            settings.LocalProxyAuthEnabled = v;
+            if (!v) settings.LocalProxyAllowLan = false;
+            await SaveSettingsAndNotify("Прокси");
+            proxyLanToggleHost.Content = BuildProxyLanToggle();
+        });
+        proxyEnabledToggleHost.Content = BuildProxyEnabledToggle();
+        proxyLanToggleHost.Content = BuildProxyLanToggle();
+        proxyAuthToggleHost.Content = BuildProxyAuthToggle();
+        network.Children.Add(proxyEnabledToggleHost);
+        network.Children.Add(proxyLanToggleHost);
+        network.Children.Add(proxyAuthToggleHost);
         network.Children.Add(Nx.Label("Логин прокси", 11, Nx.Muted)); network.Children.Add(proxyUser);
         network.Children.Add(Nx.Label("Пароль прокси", 11, Nx.Muted)); network.Children.Add(proxyPassword);
+        var proxyActions = new WrapPanel { Orientation = Orientation.Horizontal };
+        proxyActions.Children.Add(ActionButton("Копировать учётные данные", async () =>
+            await CopyTextToClipboardAsync($"{proxyUser.Text?.Trim()}:{proxyPassword.Text}"), false, compact: true));
+        proxyActions.Children.Add(ActionButton("Новый пароль", () =>
+        {
+            proxyPassword.Text = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        }, false, compact: true));
+        network.Children.Add(proxyActions);
+        network.Children.Add(ActionButton("Сбросить логин/пароль", () =>
+        {
+            proxyUser.Text = "nx_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+            proxyPassword.Text = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        }, false, compact: true));
+        network.Children.Add(proxyError);
         network.Children.Add(ActionButton("Сохранить сетевые параметры", async () =>
         {
-            if (int.TryParse(maxMux.Text, out var m)) settings.MultiplexMaxConnections = Math.Clamp(m, 1, 32);
-            if (int.TryParse(socks.Text, out var sp)) settings.LocalSocksPort = Math.Clamp(sp, 1024, 65535);
-            if (int.TryParse(http.Text, out var hp)) settings.LocalHttpPort = Math.Clamp(hp, 1024, 65535);
-            if (int.TryParse(fallbackDelay.Text, out var delay)) settings.TlsFragmentFallbackDelayMillis = Math.Clamp(delay, 0, 5000);
-            settings.LocalProxyUsername = proxyUser.Text?.Trim() ?? settings.LocalProxyUsername;
-            if (!string.IsNullOrEmpty(proxyPassword.Text)) settings.LocalProxyPassword = proxyPassword.Text;
-            if (settings.LocalProxyAuthEnabled && (string.IsNullOrWhiteSpace(settings.LocalProxyUsername) || string.IsNullOrWhiteSpace(settings.LocalProxyPassword)))
+            if (!int.TryParse(maxMux.Text, out var m) || m is < 1 or > 32)
             {
-                await ShowMessageAsync("Прокси", "Для включённой авторизации укажите и логин, и пароль.");
+                proxyError.Text = "Число соединений multiplex должно быть целым числом от 1 до 32.";
+                await ShowMessageAsync("Multiplex", proxyError.Text);
                 return;
             }
+            if (!int.TryParse(fallbackDelay.Text, out var delay) || delay is < 100 or > 5000)
+            {
+                proxyError.Text = "TLS fallback delay должен быть целым числом от 100 до 5000 мс.";
+                await ShowMessageAsync("TLS fragmentation", proxyError.Text);
+                return;
+            }
+            if (!int.TryParse(socks.Text, out var sp) || !int.TryParse(http.Text, out var hp) ||
+                sp is < 1024 or > 65535 || hp is < 1024 or > 65535 || sp == hp)
+            {
+                proxyError.Text = "Порты должны быть разными числами в диапазоне 1024–65535.";
+                await ShowMessageAsync("Прокси", proxyError.Text);
+                return;
+            }
+            var normalizedUser = new string((proxyUser.Text ?? string.Empty).Where(c => !char.IsWhiteSpace(c)).Take(64).ToArray());
+            var password = proxyPassword.Text ?? string.Empty;
+            if (normalizedUser.Length == 0 || password.Length is < 16 or > 128)
+            {
+                proxyError.Text = "Логин обязателен (до 64 символов), пароль должен содержать 16–128 символов.";
+                await ShowMessageAsync("Прокси", proxyError.Text);
+                return;
+            }
+            if (settings.LocalProxyAllowLan && !settings.LocalProxyAuthEnabled)
+            {
+                proxyError.Text = "Для доступа из LAN требуется авторизация.";
+                await ShowMessageAsync("Прокси", proxyError.Text);
+                return;
+            }
+            settings.MultiplexMaxConnections = m;
+            settings.TlsFragmentFallbackDelayMillis = delay;
+            settings.LocalSocksPort = sp;
+            settings.LocalHttpPort = hp;
+            settings.LocalProxyUsername = normalizedUser;
+            settings.LocalProxyPassword = password;
+            proxyUser.Text = normalizedUser;
+            proxyError.Text = string.Empty;
             await SaveSettingsAndNotify("Сеть");
         }, true));
         root.Children.Add(Card(network));
@@ -2683,6 +3273,9 @@ public sealed partial class MainWindow : Window
 
     private void BuildPingSettings(AppSettings settings)
     {
+        _tunnelProbeButton = null;
+        _tunnelProbeButtonLabel = null;
+        _tunnelProbeResultText = null;
         var root = SettingsSection("Пинг", "Метод измерения, тайм-аут и проверка активного туннеля");
         var stack = new StackPanel { Spacing = 10 };
         stack.Children.Add(SectionTitle("ТИП ПРОВЕРКИ"));
@@ -2696,7 +3289,7 @@ public sealed partial class MainWindow : Window
         stack.Children.Add(SectionTitle("РЕЖИМ PROXY GET/HEAD"));
         stack.Children.Add(SettingsChoice("Режим запроса", ["default", "double", "keepalive"], settings.PingMode, async value => { settings.PingMode = value; await SaveSettingsAndNotify("Проверка"); }));
         stack.Children.Add(Nx.Label("Double выполняет два запроса и показывает лучший результат. KeepAlive просит HTTP-соединение оставаться открытым; повторное использование соединения зависит от сервера.", 11, Nx.Muted, wrap: true));
-        stack.Children.Add(SettingToggle("Проверять серверы при автовыборе", "Измерять время TCP или ICMP при автоматическом выборе наиболее доступного узла.", settings.AutoPingServers, async v => { settings.AutoPingServers = v; await SaveSettingsAndNotify("Проверка"); }));
+        stack.Children.Add(SettingToggle("Автопроверка серверов", "Автоматически проверять серверы при запуске и после каждого обновления подписки. Отключите, чтобы ping запускался только вручную.", settings.AutoPingServers, async v => { settings.AutoPingServers = v; await SaveSettingsAndNotify("Проверка"); if (v) await ProbeAllServersAsync(showCompletion: false, sortByPingOnCompletion: false); }));
 
         var timeout = SettingsInput(settings.PingTimeoutSeconds.ToString(), "5");
         stack.Children.Add(SectionTitle("ТАЙМ-АУТ И URL"));
@@ -2735,16 +3328,119 @@ public sealed partial class MainWindow : Window
         stack.Children.Add(SettingsChoice("Отображение задержки", ["numeric", "scale", "both", "dots"], settings.PingDisplayMode, async value => { settings.PingDisplayMode = value; await SaveSettingsAndNotify("Отображение ping"); RenderCurrentPage(); }));
         stack.Children.Add(SectionTitle("ПРОВЕРКА АКТИВНОГО VPN"));
         stack.Children.Add(Nx.Label("GET/HEAD проверяет текущий активный туннель отдельным HTTPS-запросом. Для проверки конкретных UDP-серверов (Hysteria2/TUIC/WireGuard) используется временный sing-box outbound и реальный запрос через него.", 11, Nx.Muted, wrap: true));
-        stack.Children.Add(ActionButton(_tunnelProbeRunning ? "Проверяем…" : "Проверить активный туннель", ProbeCurrentTunnelAsync, true));
-        if (!string.IsNullOrWhiteSpace(_tunnelProbeResult))
-            stack.Children.Add(Nx.Label(_tunnelProbeResult, 12, _tunnelProbeResult.StartsWith("Ошибка", StringComparison.OrdinalIgnoreCase) ? Nx.Red : Nx.Green, wrap: true));
+        var tunnelProbeButtonHost = (Border)ActionButton("Проверить активный туннель", ProbeCurrentTunnelAsync, true);
+        _tunnelProbeButton = tunnelProbeButtonHost.Child as Button;
+        if (_tunnelProbeButton?.Content is Grid probeButtonGrid)
+            _tunnelProbeButtonLabel = probeButtonGrid.Children.OfType<TextBlock>().FirstOrDefault();
+        stack.Children.Add(tunnelProbeButtonHost);
+        _tunnelProbeResultText = Nx.Label(_tunnelProbeResult ?? string.Empty, 12, Nx.Muted, wrap: true);
+        _tunnelProbeResultText.IsVisible = !string.IsNullOrWhiteSpace(_tunnelProbeResult);
+        stack.Children.Add(_tunnelProbeResultText);
         root.Children.Add(Card(stack));
+        UpdateTunnelProbeUi();
         _pageHost.Children.Add(root);
     }
 
     private void BuildStatisticsSettings()
     {
-        var root = SettingsSection("Статистика", "Локальная история VPN-сеансов и трафика · хранение до 90 дней");
+        var root = SettingsSection("Статистика", "Текущая сессия VPN и локальная история трафика · хранение до 90 дней");
+        var live = new StackPanel { Spacing = 8 };
+        live.Children.Add(SectionTitle("ТЕКУЩЕЕ СОЕДИНЕНИЕ"));
+        _statsConnectionStatus = Nx.Label("Отключён", 20, Nx.Muted, FontWeight.Bold);
+        _statsConnectionDuration = Nx.Label("Время соединения: —", 12, Nx.Text);
+        live.Children.Add(_statsConnectionStatus);
+        live.Children.Add(_statsConnectionDuration);
+        live.Children.Add(SectionTitle("СКОРОСТЬ ПРОКСИ-СОЕДИНЕНИЯ"));
+        var rates = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 12 };
+        var down = new StackPanel { Spacing = 3 };
+        down.Children.Add(Nx.Label("Входящая", 11, Nx.Muted));
+        _statsReceiveRate = Nx.Label("—", 18, Nx.Text, FontWeight.Bold);
+        down.Children.Add(_statsReceiveRate);
+        var up = new StackPanel { Spacing = 3 };
+        up.Children.Add(Nx.Label("Исходящая", 11, Nx.Muted));
+        _statsSendRate = Nx.Label("—", 18, Nx.Text, FontWeight.Bold);
+        up.Children.Add(_statsSendRate);
+        rates.Children.Add(down); Grid.SetColumn(up, 1); rates.Children.Add(up);
+        live.Children.Add(rates);
+        live.Children.Add(SectionTitle("ТРАФИК VPN-ТУННЕЛЯ"));
+        _statsReceivedTotal = Nx.Label("Входящий: —", 12, Nx.Text);
+        _statsSentTotal = Nx.Label("Исходящий: —", 12, Nx.Text);
+        live.Children.Add(_statsReceivedTotal);
+        live.Children.Add(_statsSentTotal);
+        live.Children.Add(Nx.Label("Источник: sing-box Clash API · /connections", 10, Nx.Muted));
+        root.Children.Add(Card(live));
+
+        var proxyTraffic = new StackPanel { Spacing = 7 };
+        proxyTraffic.Children.Add(SectionTitle("PROXY TRAFFIC"));
+        _statsProxyReceived = Nx.Label("Входящий: —", 12, Nx.Text);
+        _statsProxySent = Nx.Label("Исходящий: —", 12, Nx.Text);
+        proxyTraffic.Children.Add(_statsProxyReceived);
+        proxyTraffic.Children.Add(_statsProxySent);
+        root.Children.Add(Card(proxyTraffic));
+
+        var directTraffic = new StackPanel { Spacing = 7 };
+        directTraffic.Children.Add(SectionTitle("DIRECT TRAFFIC"));
+        _statsDirectReceived = Nx.Label("Входящий: —", 12, Nx.Text);
+        _statsDirectSent = Nx.Label("Исходящий: —", 12, Nx.Text);
+        directTraffic.Children.Add(_statsDirectReceived);
+        directTraffic.Children.Add(_statsDirectSent);
+        root.Children.Add(Card(directTraffic));
+
+        _statsBreakdownHint = Nx.Card(Nx.Column(6,
+            Nx.Label("Раздельные счётчики собираются по снимкам активных соединений Clash API. Android использует события libbox; в Windows очень короткие соединения, завершившиеся между опросами, могут быть учтены не полностью.", 10, Nx.Muted, wrap: true)),
+            borderColor: Amber);
+        root.Children.Add(_statsBreakdownHint);
+
+        _statisticsHistoryHost = new StackPanel { Spacing = 12 };
+        RefreshStatisticsHistoryContent();
+        root.Children.Add(_statisticsHistoryHost);
+        _pageHost.Children.Add(root);
+        UpdateStatisticsUi();
+    }
+
+    private void UpdateStatisticsUi()
+    {
+        if (_statsConnectionStatus is null) return;
+        var connected = _engineStatus.State == TunnelState.Running;
+        _statsConnectionStatus.Text = connected ? "Подключён" : _engineStatus.State switch
+        {
+            TunnelState.Starting => "Подключение…",
+            TunnelState.Reconnecting => "Переподключение…",
+            TunnelState.Paused => "Приостановлен",
+            TunnelState.Failed => "Ошибка подключения",
+            _ => "Отключён"
+        };
+        _statsConnectionStatus.Foreground = Brush(connected ? Nx.Green : _engineStatus.State is TunnelState.Failed ? Nx.Red : Nx.Muted);
+        var startedAt = _engineStatus.ConnectedAt ?? _historySessionStartedAt;
+        _statsConnectionDuration!.Text = connected && startedAt is not null
+            ? "Время соединения: " + FormatDuration(DateTimeOffset.UtcNow - startedAt.Value)
+            : "Время соединения: —";
+        var sample = _lastTrafficSample;
+        _statsReceiveRate!.Text = connected && sample is not null ? FormatRate(sample.ReceiveBytesPerSecond) : "—";
+        _statsSendRate!.Text = connected && sample is not null ? FormatRate(sample.SendBytesPerSecond) : "—";
+        _statsReceivedTotal!.Text = "Входящий: " + (connected && sample is not null ? FormatBytes(sample.ReceivedBytes) : "—");
+        _statsSentTotal!.Text = "Исходящий: " + (connected && sample is not null ? FormatBytes(sample.SentBytes) : "—");
+        var breakdownAvailable = connected && sample?.BreakdownAvailable == true;
+        _statsProxyReceived!.Text = "Входящий: " + (breakdownAvailable ? FormatBytes(sample!.ProxyReceivedBytes) : "—");
+        _statsProxySent!.Text = "Исходящий: " + (breakdownAvailable ? FormatBytes(sample!.ProxySentBytes) : "—");
+        _statsDirectReceived!.Text = "Входящий: " + (breakdownAvailable ? FormatBytes(sample!.DirectReceivedBytes) : "—");
+        _statsDirectSent!.Text = "Исходящий: " + (breakdownAvailable ? FormatBytes(sample!.DirectSentBytes) : "—");
+        if (_statsBreakdownHint is not null) _statsBreakdownHint.IsVisible = connected && !breakdownAvailable;
+    }
+
+    private static string FormatDuration(TimeSpan duration)
+    {
+        var value = duration < TimeSpan.Zero ? TimeSpan.Zero : duration;
+        return value.TotalHours >= 1
+            ? $"{(int)value.TotalHours:00}:{value.Minutes:00}:{value.Seconds:00}"
+            : $"{value.Minutes:00}:{value.Seconds:00}";
+    }
+
+    private void RefreshStatisticsHistoryContent()
+    {
+        if (_statisticsHistoryHost is null || _page != "settings" || _settingsSection != "statistics") return;
+        var host = _statisticsHistoryHost;
+        host.Children.Clear();
         var samples = _historySnapshot.Samples.OrderBy(x => x.At).ToList();
         var sessions = _historySnapshot.Sessions.OrderByDescending(x => x.StartedAt).ToList();
         var cutoff = DateTimeOffset.UtcNow.AddDays(-30);
@@ -2758,11 +3454,11 @@ public sealed partial class MainWindow : Window
         AddStat(grid, 0, "СЕАНСОВ · 30 ДНЕЙ", activeSessions.ToString());
         AddStat(grid, 1, "ЗАПИСЕЙ ТРАФИКА", samples.Count.ToString());
         Grid.SetRow(grid.Children[2], 1); Grid.SetRow(grid.Children[3], 1);
-        root.Children.Add(Card(grid));
+        host.Children.Add(Card(grid));
 
         var traffic = new StackPanel { Spacing = 8 };
         traffic.Children.Add(SectionTitle("ТРАФИК ПО ДНЯМ · ПОСЛЕДНИЕ 30 ДНЕЙ"));
-        var daily = samples.Where(x => x.At >= DateTimeOffset.UtcNow.AddDays(-30))
+        var daily = samples.Where(x => x.At >= cutoff)
             .GroupBy(x => x.At.ToLocalTime().Date).OrderByDescending(x => x.Key).Take(30).ToList();
         if (daily.Count == 0) traffic.Children.Add(Nx.Label("История появится после работы VPN. Трафик записывается каждые пять минут при активном TUN; завершение сеанса фиксируется отдельно.", 12, Nx.Muted, wrap: true));
         var dailyValues = daily.Select(day => new
@@ -2784,7 +3480,7 @@ public sealed partial class MainWindow : Window
             line.Children.Add(Nx.Label($"↓ {FormatBytes(value.Down)}   ↑ {FormatBytes(value.Up)}", 11, Nx.Muted));
             traffic.Children.Add(line);
         }
-        root.Children.Add(Card(traffic));
+        host.Children.Add(Card(traffic));
 
         var sessionPanel = new StackPanel { Spacing = 8 };
         sessionPanel.Children.Add(SectionTitle("ПОСЛЕДНИЕ VPN-СЕАНСЫ"));
@@ -2797,11 +3493,10 @@ public sealed partial class MainWindow : Window
             sessionPanel.Children.Add(Nx.Label($"{session.ServerName} · {session.StartedAt.ToLocalTime():dd.MM.yyyy HH:mm} — {ended}", 12, Nx.Text, FontWeight.SemiBold, wrap: true));
             sessionPanel.Children.Add(Nx.Label($"{durationText} · ↓ {FormatBytes(session.ReceivedBytes)} · ↑ {FormatBytes(session.SentBytes)}{(string.IsNullOrWhiteSpace(session.EndReason) ? "" : " · " + session.EndReason)}", 10, Nx.Muted, wrap: true));
         }
-        root.Children.Add(Card(sessionPanel));
-        root.Children.Add(Card(Nx.Column(8,
+        host.Children.Add(Card(sessionPanel));
+        host.Children.Add(Card(Nx.Column(8,
             Nx.Label("Данные сохраняются локально в traffic-history.json в каталоге данных Tornex. Хранится до 90 дней; статистика не отправляется на сервер.", 11, Nx.Muted, wrap: true),
             ActionButton("Очистить историю", ClearTrafficHistoryAsync, false))));
-        _pageHost.Children.Add(root);
     }
 
     private void BuildApplicationSettings(AppSettings settings)
@@ -2831,7 +3526,8 @@ public sealed partial class MainWindow : Window
         subscriptions.Children.Add(SectionTitle("ОБНОВЛЕНИЕ ПОДПИСОК"));
         subscriptions.Children.Add(SettingToggle("Обновлять подписки при запуске", "Запрашивать обновления для включённых подписок после старта приложения.", settings.AutoRefreshOnLaunch, async v => { settings.AutoRefreshOnLaunch = v; await SaveSettingsAndNotify("Подписки"); }));
         subscriptions.Children.Add(SettingToggle("Автообновление по расписанию", "Обновлять включённые подписки с заданным интервалом, пока Tornex запущен.", settings.AutoRefreshSubscriptions, async v => { settings.AutoRefreshSubscriptions = v; _lastAutoRefreshCheckUtc = DateTimeOffset.MinValue; await SaveSettingsAndNotify("Подписки"); }));
-        subscriptions.Children.Add(SettingToggle("Показывать сообщение об успешном обновлении", "Показывать результат обновления подписок в строке состояния Tornex.", settings.NotifyOnSubscriptionUpdate, async v => { settings.NotifyOnSubscriptionUpdate = v; await SaveSettingsAndNotify("Подписки"); }));
+        subscriptions.Children.Add(SettingToggle("Уведомлять об успешном обновлении", "Показывать системное уведомление Windows после фонового обновления подписки. Результат также отображается в строке состояния Tornex.", settings.NotifyOnSubscriptionUpdate, async v => { settings.NotifyOnSubscriptionUpdate = v; await SaveSettingsAndNotify("Подписки"); }));
+        subscriptions.Children.Add(SettingToggle("Разрешить сворачивание подписок", "Показывать управление сворачиванием групп серверов по каждой подписке — как в Android.", settings.AllowCollapseSubscriptions, async v => { settings.AllowCollapseSubscriptions = v; await SaveSettingsAndNotify("Подписки"); }));
         subscriptions.Children.Add(SettingToggle("Отправлять HWID в Cookie", "Передавать случайный идентификатор установки в Cookie HWID только при явном согласии.", settings.SendHwidInCookie, async v => { settings.SendHwidInCookie = v; await SaveSettingsAndNotify("Подписки"); }));
         subscriptions.Children.Add(SettingToggle("Разрешать небезопасные TLS-сертификаты", "Отключает проверку сертификатов при загрузке подписок. Используйте только для доверенного источника.", settings.AllowInsecureSubscriptionCertificates, async v => { settings.AllowInsecureSubscriptionCertificates = v; await SaveSettingsAndNotify("Подписки"); }));
         var interval = SettingsInput(Math.Clamp(settings.SubscriptionRefreshIntervalMinutes / 60, 1, 730).ToString(), "24");
@@ -2859,8 +3555,8 @@ public sealed partial class MainWindow : Window
 
         var diagnostics = new StackPanel { Spacing = 10 };
         diagnostics.Children.Add(SectionTitle("ПРОВЕРКА ПРИ ЗАПУСКЕ"));
-        diagnostics.Children.Add(SettingToggle("Проверять серверы при запуске", "После запуска обновить задержку доступных серверов.", settings.PingOnLaunch, async v => { settings.PingOnLaunch = v; await SaveSettingsAndNotify("Проверка"); }));
-        diagnostics.Children.Add(SettingToggle("Проверять серверы при автовыборе", "Измерять доступность узлов при автоматическом выборе сервера.", settings.AutoPingServers, async v => { settings.AutoPingServers = v; await SaveSettingsAndNotify("Проверка"); }));
+        diagnostics.Children.Add(SettingToggle("Проверять серверы при запуске", "Один раз выполнить endpoint-проверку всех серверов после открытия приложения.", settings.PingOnLaunch, async v => { settings.PingOnLaunch = v; await SaveSettingsAndNotify("Проверка"); if (v && !_pingOnLaunchTriggered) { _pingOnLaunchTriggered = true; await ProbeAllServersAsync(showCompletion: false, sortByPingOnCompletion: false); } }));
+        diagnostics.Children.Add(SettingToggle("Автопроверка серверов", "Автоматически проверять серверы при запуске и после каждого обновления подписки. Отключите, чтобы ping запускался только вручную.", settings.AutoPingServers, async v => { settings.AutoPingServers = v; await SaveSettingsAndNotify("Проверка"); if (v) await ProbeAllServersAsync(showCompletion: false, sortByPingOnCompletion: false); }));
         root.Children.Add(Card(diagnostics));
 
         var appearance = new StackPanel { Spacing = 10 };
@@ -3010,7 +3706,21 @@ public sealed partial class MainWindow : Window
         root.Children.Add(Card(Nx.Label("Вместо Android package name используются имена процессов Windows, например chrome.exe или telegram.exe. В режиме «Только выбранные» укажите хотя бы один процесс.", 12, Nx.Muted, wrap: true)));
         var mode = SettingsChoice("Область применения VPN", ["all", "include", "exclude"], settings.RoutingMode, async v => { settings.RoutingMode = v; await SaveSettingsAndNotify("Маршрутизация"); RenderCurrentPage(); });
         root.Children.Add(Card(mode));
-        var selected = RuleEditor("Через VPN · процессы (.exe)", settings.SelectedPackages);
+        var selected = RuleEditor("Через VPN · процессы (.exe)", settings.WindowsSelectedProcessNames);
+        var androidPackageIds = settings.SelectedPackages
+            .Where(value => !value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                value.Count(character => character == '.') >= 2 &&
+                value.Split('.').All(part => part.Length > 0 && part.All(character => char.IsLetterOrDigit(character) || character == '_')))
+            .Take(5)
+            .ToList();
+        if (androidPackageIds.Count > 0)
+        {
+            var examples = string.Join(", ", androidPackageIds);
+            root.Children.Add(Nx.Card(Nx.Column(6,
+                Nx.Label("Найдены идентификаторы Android-приложений", 12, Nx.Amber, FontWeight.SemiBold),
+                Nx.Label($"{examples}. Windows не может сопоставить package ID с процессом автоматически. Для режима «Только выбранные» замените эти значения на реальные имена .exe через кнопку «Выбрать приложения Windows». Иначе правила могут не совпасть ни с одним процессом.", 11, Nx.Muted, wrap: true)),
+                padding: 13, borderColor: Nx.A(Nx.Amber, 0.62)));
+        }
         var directDomains = RuleEditor("Напрямую · домены", settings.DirectDomains);
         var proxyDomains = RuleEditor("Через VPN · домены", settings.ProxyDomains);
         var blockedDomains = RuleEditor("Блокировать · домены", settings.BlockedDomains);
@@ -3022,15 +3732,44 @@ public sealed partial class MainWindow : Window
         foreach (var editor in new[] { selected, directDomains, proxyDomains, blockedDomains, directIp, blockedIp, directProcess, proxyProcess, blockedProcess }) root.Children.Add(editor.Card);
         root.Children.Add(ActionButton("Сохранить пользовательские правила", async () =>
         {
-            settings.SelectedPackages = ParseLines(selected.Input.Text);
-            settings.DirectDomains = ParseLines(directDomains.Input.Text);
-            settings.ProxyDomains = ParseLines(proxyDomains.Input.Text);
-            settings.BlockedDomains = ParseLines(blockedDomains.Input.Text);
-            settings.DirectIpCidrs = ParseLines(directIp.Input.Text);
-            settings.BlockedIpCidrs = ParseLines(blockedIp.Input.Text);
-            settings.DirectProcessNames = ParseLines(directProcess.Input.Text);
-            settings.ProxyProcessNames = ParseLines(proxyProcess.Input.Text);
-            settings.BlockedProcessNames = ParseLines(blockedProcess.Input.Text);
+            List<string> parsedSelected, parsedDirectProcess, parsedProxyProcess, parsedBlockedProcess;
+            List<string> parsedDirectIp, parsedBlockedIp;
+            List<string> parsedDirectDomains, parsedProxyDomains, parsedBlockedDomains;
+            try
+            {
+                parsedSelected = RoutingPolicyCompiler.NormalizeProcessNames(ParseLines(selected.Input.Text));
+                parsedDirectProcess = RoutingPolicyCompiler.NormalizeProcessNames(ParseLines(directProcess.Input.Text));
+                parsedProxyProcess = RoutingPolicyCompiler.NormalizeProcessNames(ParseLines(proxyProcess.Input.Text));
+                parsedBlockedProcess = RoutingPolicyCompiler.NormalizeProcessNames(ParseLines(blockedProcess.Input.Text));
+                parsedDirectIp = RoutingPolicyCompiler.NormalizeIpCidrs(ParseLines(directIp.Input.Text));
+                parsedBlockedIp = RoutingPolicyCompiler.NormalizeIpCidrs(ParseLines(blockedIp.Input.Text));
+                parsedDirectDomains = RoutingPolicyCompiler.ParseDomainLines(directDomains.Input.Text ?? string.Empty);
+                parsedProxyDomains = RoutingPolicyCompiler.ParseDomainLines(proxyDomains.Input.Text ?? string.Empty);
+                parsedBlockedDomains = RoutingPolicyCompiler.ParseDomainLines(blockedDomains.Input.Text ?? string.Empty);
+            }
+            catch (Exception ex)
+            {
+                await ShowMessageAsync("Некорректные правила маршрутизации", ex.Message);
+                return;
+            }
+
+            var overlappingDomains = parsedDirectDomains.Intersect(parsedProxyDomains, StringComparer.OrdinalIgnoreCase).ToList();
+            if (overlappingDomains.Count > 0)
+            {
+                await ShowMessageAsync("Конфликт доменных правил",
+                    $"Домен {overlappingDomains[0]} одновременно указан для обхода и VPN. Удалите его из одного списка.");
+                return;
+            }
+
+            settings.WindowsSelectedProcessNames = parsedSelected;
+            settings.DirectDomains = parsedDirectDomains;
+            settings.ProxyDomains = parsedProxyDomains;
+            settings.BlockedDomains = parsedBlockedDomains;
+            settings.DirectIpCidrs = parsedDirectIp;
+            settings.BlockedIpCidrs = parsedBlockedIp;
+            settings.DirectProcessNames = parsedDirectProcess;
+            settings.ProxyProcessNames = parsedProxyProcess;
+            settings.BlockedProcessNames = parsedBlockedProcess;
             await SaveSettingsAndNotify("Маршрутизация");
         }, true));
 
@@ -3060,7 +3799,7 @@ public sealed partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(name)) return;
         var domains = await PromptAsync("Домены", "По одному домену на строку", initial: string.Join(Environment.NewLine, rule.Domains), multiline: true);
         var cidrs = await PromptAsync("IP / CIDR", "По одной сети на строку", initial: string.Join(Environment.NewLine, rule.IpCidrs), multiline: true);
-        var ports = await PromptAsync("Порты", "Например: 80,443 или 1000:2000", initial: rule.Ports);
+        var ports = await PromptAsync("Порты", "Например: 80,443 или 1000-2000", initial: rule.Ports);
         var networkIndex = await ChooseAsync("Тип сети", ["Все протоколы", "TCP", "UDP", "ICMP"], rule.Network switch { "tcp" => 1, "udp" => 2, "icmp" => 3, _ => 0 });
         var outboundIndex = await ChooseAsync("Действие", ["Через VPN", "Напрямую", "Блокировать"], rule.Outbound switch { "direct" => 1, "block" => 2, _ => 0 });
         var nextDomains = ParseLines(domains);
@@ -3070,12 +3809,35 @@ public sealed partial class MainWindow : Window
             await ShowMessageAsync("Пустое правило", "Добавьте хотя бы один домен, IP/CIDR, порт или выберите тип сети.");
             return;
         }
-        rule.Name = name.Trim();
-        rule.Domains = nextDomains;
-        rule.IpCidrs = nextCidrs;
-        rule.Ports = ports?.Trim() ?? "";
-        rule.Network = networkIndex switch { 1 => "tcp", 2 => "udp", 3 => "icmp", _ => "all" };
-        rule.Outbound = outboundIndex switch { 1 => "direct", 2 => "block", _ => "proxy" };
+        if (name.Trim().Length > 128 || nextDomains.Count > 50 || nextCidrs.Count > 50)
+        {
+            await ShowMessageAsync("Некорректное правило", "Название ограничено 128 символами; доменов и IP-условий может быть не более 50 каждого вида.");
+            return;
+        }
+        var candidateRule = new TrafficRouteRule
+        {
+            Id = rule.Id, Name = name.Trim(), Domains = nextDomains, IpCidrs = nextCidrs,
+            Ports = ports?.Trim() ?? "", Network = networkIndex switch { 1 => "tcp", 2 => "udp", 3 => "icmp", _ => "all" },
+            Outbound = outboundIndex switch { 1 => "direct", 2 => "block", _ => "proxy" }
+        };
+        try
+        {
+            var validation = _snapshot.Settings.Clone();
+            validation.UseTrafficPreset = false;
+            validation.RouteRules = validation.RouteRules.Select(existing => existing.Id == rule.Id ? candidateRule : existing).ToList();
+            RoutingPolicyCompiler.BuildRoute(validation, "proxy");
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("Некорректное правило маршрутизации", ex.Message);
+            return;
+        }
+        rule.Name = candidateRule.Name;
+        rule.Domains = candidateRule.Domains;
+        rule.IpCidrs = candidateRule.IpCidrs;
+        rule.Ports = candidateRule.Ports;
+        rule.Network = candidateRule.Network;
+        rule.Outbound = candidateRule.Outbound;
         await SaveSettingsAndNotify("Маршрутизация");
         RenderCurrentPage();
     }
@@ -3086,7 +3848,7 @@ public sealed partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(name)) return;
         var domains = await PromptAsync("Домены", "По одному домену на строку", multiline: true);
         var cidrs = await PromptAsync("IP / CIDR", "По одной сети на строку", multiline: true);
-        var ports = await PromptAsync("Порты", "Например: 80,443 или 1000:2000");
+        var ports = await PromptAsync("Порты", "Например: 80,443 или 1000-2000");
         var networkIndex = await ChooseAsync("Тип сети", ["Все протоколы", "TCP", "UDP", "ICMP"]);
         var outboundIndex = await ChooseAsync("Действие", ["Через VPN", "Напрямую", "Блокировать"]);
         var rule = new TrafficRouteRule
@@ -3098,6 +3860,28 @@ public sealed partial class MainWindow : Window
         if (rule.Domains.Count == 0 && rule.IpCidrs.Count == 0 && string.IsNullOrWhiteSpace(rule.Ports) && rule.Network == "all")
         {
             await ShowMessageAsync("Пустое правило", "Добавьте хотя бы один домен, IP/CIDR, порт или выберите тип сети.");
+            return;
+        }
+        if (name.Trim().Length > 128 || rule.Domains.Count > 50 || rule.IpCidrs.Count > 50)
+        {
+            await ShowMessageAsync("Некорректное правило", "Название ограничено 128 символами; доменов и IP-условий может быть не более 50 каждого вида.");
+            return;
+        }
+        if (_snapshot.Settings.RouteRules.Count >= 100)
+        {
+            await ShowMessageAsync("Лимит правил", "Можно сохранить не более 100 пользовательских правил маршрутизации.");
+            return;
+        }
+        try
+        {
+            var validation = _snapshot.Settings.Clone();
+            validation.UseTrafficPreset = false;
+            validation.RouteRules.Add(rule);
+            RoutingPolicyCompiler.BuildRoute(validation, "proxy");
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("Некорректное правило маршрутизации", ex.Message);
             return;
         }
         _snapshot.Settings.RouteRules.Add(rule);
@@ -3147,44 +3931,112 @@ public sealed partial class MainWindow : Window
         root.Children.Add(Card(catalog));
         foreach (var set in settings.RemoteRuleSets.ToList())
         {
-            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto") };
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto,Auto") };
             var details = Nx.Column(3, Nx.Label(set.Tag, 13, Nx.Text, FontWeight.SemiBold), Nx.Label(set.Url, 10, Nx.Muted, wrap: true), Nx.Label($"{set.Format} · {set.Outbound}", 10, Nx.Muted));
             row.Children.Add(details);
+            var edit = ActionButton("Изменить", () => EditRemoteRuleSetAsync(set), false, compact: true);
+            Grid.SetColumn(edit, 1); row.Children.Add(edit);
             var enabled = new NxSwitch(set.Enabled, true);
             enabled.Changed += async value => { set.Enabled = value; await SaveSettingsAndNotify("Маршрутизация"); };
-            Grid.SetColumn(enabled, 1); row.Children.Add(enabled);
+            Grid.SetColumn(enabled, 2); row.Children.Add(enabled);
             var remove = ActionButton("×", async () => { settings.RemoteRuleSets.Remove(set); await SaveSettingsAndNotify("Маршрутизация"); RenderCurrentPage(); }, false, compact: true);
-            Grid.SetColumn(remove, 2); row.Children.Add(remove);
+            Grid.SetColumn(remove, 3); row.Children.Add(remove);
             root.Children.Add(Card(row, 12));
         }
         root.Children.Add(ActionButton("Добавить удалённый rule-set", AddRemoteRuleSetAsync, true));
         _pageHost.Children.Add(root);
     }
 
-    private async Task AddRemoteRuleSetAsync()
+    private Task AddRemoteRuleSetAsync() => EditRemoteRuleSetAsync(null);
+
+    private async Task EditRemoteRuleSetAsync(RemoteRuleSet? initial)
     {
-        var tag = await PromptAsync("Rule-set tag", "Например: geoip-custom");
-        if (string.IsNullOrWhiteSpace(tag)) return;
-        var url = await PromptAsync("URL rule-set", "https://example.com/rules.srs");
-        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        var settings = _snapshot.Settings;
+        if (initial is null && settings.RemoteRuleSets.Count >= 20)
         {
-            await ShowMessageAsync("Некорректный URL", "Укажите абсолютный HTTP(S)-адрес rule-set.");
+            await ShowMessageAsync("Лимит rule-set", "Можно сохранить не более 20 удалённых rule-set.");
             return;
         }
-        if (_snapshot.Settings.RemoteRuleSets.Any(x => x.Tag.Equals(tag.Trim(), StringComparison.OrdinalIgnoreCase)))
+
+        var tag = SettingsInput(initial?.Tag ?? "custom-rules", "Уникальный tag");
+        tag.MaxLength = 64;
+        var url = SettingsInput(initial?.Url ?? "", "https://example.com/rules.srs");
+        url.MaxLength = 2048;
+        var format = initial?.Format ?? "binary";
+        var outbound = initial?.Outbound ?? "direct";
+        var enabled = initial?.Enabled ?? true;
+        var error = Nx.Label("", 11, Nx.Red, wrap: true);
+
+        var content = new StackPanel { Spacing = 10 };
+        content.Children.Add(Heading(initial is null ? "Добавить rule-set" : "Изменить rule-set",
+            "Параметры удалённого набора правил sing-box"));
+        content.Children.Add(Nx.Label("Уникальный tag", 11, Nx.Muted));
+        content.Children.Add(tag);
+        content.Children.Add(Nx.Label("HTTPS URL", 11, Nx.Muted));
+        content.Children.Add(url);
+        content.Children.Add(SettingsChoice("Формат", ["binary", "source"], format, value => { format = value; return Task.CompletedTask; }));
+        content.Children.Add(SettingsChoice("Действие", ["direct", "proxy", "block"], outbound, value => { outbound = value; return Task.CompletedTask; }));
+        content.Children.Add(SettingToggle("Включить", "Использовать rule-set после следующего подключения VPN.", enabled,
+            value => { enabled = value; return Task.CompletedTask; }));
+        content.Children.Add(error);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8 };
+        actions.Children.Add(ActionButton("Отмена", () => CloseInWindowOverlay(false), false, compact: true));
+        actions.Children.Add(ActionButton("Сохранить", async () =>
         {
-            await ShowMessageAsync("Tag уже существует", "Каждый включённый rule-set должен иметь уникальный tag.");
-            return;
-        }
-        var format = await ChooseAsync("Формат rule-set", ["Бинарный .srs", "Исходный .json"]);
-        var action = await ChooseAsync("Действие для совпадений", ["Через VPN", "Напрямую", "Блокировать"]);
-        _snapshot.Settings.RemoteRuleSets.Add(new RemoteRuleSet
-        {
-            Tag = tag.Trim(), Url = uri.ToString(), Format = format == 1 ? "source" : "binary",
-            Outbound = action switch { 1 => "direct", 2 => "block", _ => "proxy" }
-        });
-        await SaveSettingsAndNotify("Маршрутизация");
-        RenderCurrentPage();
+            var nextTag = tag.Text?.Trim() ?? "";
+            var nextUrlText = url.Text?.Trim() ?? "";
+            if (!System.Text.RegularExpressions.Regex.IsMatch(nextTag, "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"))
+            {
+                error.Text = "Tag: латиница, цифры, точка, дефис или подчёркивание (1–64 символа).";
+                return;
+            }
+            if (!TryNormalizeHttpsUrl(nextUrlText, out var normalizedUrl))
+            {
+                error.Text = "Укажите корректный HTTPS URL без логина и пароля (до 2048 символов).";
+                return;
+            }
+            if (settings.RemoteRuleSets.Any(x => !ReferenceEquals(x, initial) && !string.Equals(x.Id, initial?.Id, StringComparison.Ordinal) &&
+                    x.Tag.Equals(nextTag, StringComparison.OrdinalIgnoreCase)))
+            {
+                error.Text = "Такой tag уже используется другим rule-set.";
+                return;
+            }
+            var candidate = new RemoteRuleSet
+            {
+                Id = initial?.Id ?? Guid.NewGuid().ToString("N"), Tag = nextTag, Url = normalizedUrl,
+                Format = format is "binary" or "source" ? format : "binary",
+                Outbound = outbound is "direct" or "proxy" or "block" ? outbound : "direct",
+                Enabled = enabled
+            };
+            try
+            {
+                var validation = settings.Clone();
+                validation.RemoteRuleSets = validation.RemoteRuleSets
+                    .Where(x => initial is null || x.Id != initial.Id)
+                    .Append(candidate).ToList();
+                RoutingPolicyCompiler.BuildRoute(validation, "proxy");
+            }
+            catch (Exception ex)
+            {
+                error.Text = ex.Message;
+                return;
+            }
+
+            if (initial is null) settings.RemoteRuleSets.Add(candidate);
+            else
+            {
+                initial.Tag = candidate.Tag;
+                initial.Url = candidate.Url;
+                initial.Format = candidate.Format;
+                initial.Outbound = candidate.Outbound;
+                initial.Enabled = candidate.Enabled;
+            }
+            await SaveSettingsAndNotify("Маршрутизация");
+            CloseInWindowOverlay(true);
+            RenderCurrentPage();
+        }, true, compact: true));
+        content.Children.Add(actions);
+        await ShowOverlayAsync(content, 620, 680);
     }
 
     private void BuildLogSettings(AppSettings settings)
@@ -3506,7 +4358,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var selected = _snapshot.Settings.SelectedPackages.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var selected = _snapshot.Settings.WindowsSelectedProcessNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var categoryLabels = new[] { "Все", "Запущенные", "Установленные" };
         var categoryIndex = 0;
         var content = new StackPanel { Spacing = 10 };
@@ -3605,7 +4457,7 @@ public sealed partial class MainWindow : Window
         actions.Children.Add(ActionButton("Отмена", () => CloseInWindowOverlay(false), false, compact: true));
         actions.Children.Add(ActionButton("Готово", async () =>
         {
-            _snapshot.Settings.SelectedPackages = selected
+            _snapshot.Settings.WindowsSelectedProcessNames = selected
                 .OrderBy(value => value, StringComparer.OrdinalIgnoreCase)
                 .ToList();
             await SaveSettingsAndNotify("Маршрутизация");
@@ -3770,22 +4622,23 @@ public sealed partial class MainWindow : Window
         if (_engineStatus.State == TunnelState.Paused)
         {
             _busy = true;
-            RenderCurrentPage();
+            UpdateVisibleConnectionState();
             try
             {
                 if (await EnsureNoCompetingVpnConnectionsAsync())
                     await _engine.ResumeAsync();
             }
             catch (Exception ex) { await ShowMessageAsync("Не удалось возобновить VPN", ex.Message); }
-            finally { _busy = false; RenderCurrentPage(); }
+            finally { _busy = false; UpdateVisibleConnectionState(); }
             return;
         }
         if (_engineStatus.State is TunnelState.Running or TunnelState.Starting or TunnelState.Reconnecting)
         {
             _busy = true;
+            UpdateVisibleConnectionState();
             try { await _engine.DisconnectAsync(); }
             catch (Exception ex) { await ShowMessageAsync("Отключение", ex.Message); }
-            finally { _busy = false; RenderCurrentPage(); }
+            finally { _busy = false; UpdateVisibleConnectionState(); }
             return;
         }
         var availableNodes = GetActiveNodes();
@@ -3806,7 +4659,7 @@ public sealed partial class MainWindow : Window
             await SaveSnapshotAsync();
         }
         _busy = true;
-        RenderCurrentPage();
+        UpdateVisibleConnectionState();
         try
         {
             if (!await EnsureNoCompetingVpnConnectionsAsync()) return;
@@ -3819,7 +4672,7 @@ public sealed partial class MainWindow : Window
             _messageLine.Text = ex.Message;
             await ShowMessageAsync("Не удалось подключиться", ex.Message);
         }
-        finally { _busy = false; RenderCurrentPage(); }
+        finally { _busy = false; UpdateVisibleConnectionState(); }
     }
 
     private async Task ImportFromClipboardAsync()
@@ -3879,6 +4732,8 @@ public sealed partial class MainWindow : Window
         _snapshot.Nodes.AddRange(profiles);
         _snapshot.SelectedNodeId ??= profiles[0].Id;
         await SaveSnapshotAsync();
+        if (_snapshot.Settings.AutoPingServers)
+            await ProbeAllServersAsync(showCompletion: false, sortByPingOnCompletion: false);
         _messageLine.Text = $"Импортировано {profiles.Count} профилей из {sourceName}.";
         await ShowMessageAsync("Импорт завершён", $"Добавлено серверов: {profiles.Count}.");
         Navigate("servers");
@@ -3906,7 +4761,7 @@ public sealed partial class MainWindow : Window
         try
         {
             RoutingPolicyCompiler.BuildRoute(_snapshot.Settings, "proxy");
-            await SaveSnapshotAsync();
+            await SaveSettingsAndNotify("Маршрутизация", "Rule-set добавлен. Он будет загружен при следующем подключении VPN.");
         }
         catch
         {
@@ -3995,7 +4850,7 @@ public sealed partial class MainWindow : Window
             throw;
         }
         finally { settings.UseTrafficPreset = previousPreset; }
-        await SaveSnapshotAsync();
+        await SaveSettingsAndNotify("Маршрутизация", "Правила импортированы и сохранены.");
         var truncated = imported.Count - accepted.Count;
         await ShowMessageAsync("Правила импортированы", $"Добавлено правил: {accepted.Count}.{(truncated > 0 ? $" Пропущено из-за лимита: {truncated}." : "")}");
     }
@@ -4113,6 +4968,8 @@ public sealed partial class MainWindow : Window
             _focusedSubscriptionId = sub.Id;
             _collapsedSubscriptions.Remove(sub.Id);
             await SaveSnapshotAsync();
+            if (_snapshot.Settings.AutoPingServers)
+                await ProbeAllServersAsync(showCompletion: false, sortByPingOnCompletion: false);
             _messageLine.Text = $"Подписка {name}: импортировано {nodes.Count} серверов.";
             await ShowMessageAsync("Подписка добавлена", $"Получено серверов: {nodes.Count}.");
             Navigate("servers");
@@ -4128,6 +4985,8 @@ public sealed partial class MainWindow : Window
             SetBusyMessage($"Обновляем {subscription.Name}…");
             var count = await RefreshSubscriptionDataAsync(subscription);
             _subscriptionRetryAfter.Remove(subscription.Id);
+            if (_snapshot.Settings.AutoPingServers)
+                await ProbeAllServersAsync(showCompletion: false, sortByPingOnCompletion: false);
             await ShowMessageAsync("Подписка обновлена", $"Получено серверов: {count}.");
             Navigate("servers");
         }
@@ -4165,22 +5024,40 @@ public sealed partial class MainWindow : Window
         if (!_subscriptionsRefreshing.Add(subscription.Id)) return subscription.NodeIds.Count;
         try
         {
+            var requestedUrl = subscription.Url;
             var result = await FetchSubscriptionAsync(subscription);
             if (result.Profiles.Count == 0)
                 throw new InvalidOperationException("Подписка вернула пустой список профилей. Старые серверы сохранены.");
-            var oldNodes = _snapshot.Nodes.Where(n => n.SubscriptionId == subscription.Id).ToList();
-            var oldByConfig = oldNodes.GroupBy(n => n.RawConfig.Trim(), StringComparer.Ordinal)
-                .ToDictionary(g => g.Key, g => new Queue<NodeProfile>(g), StringComparer.Ordinal);
-            var capacity = Math.Max(0, 2000 - (_snapshot.Nodes.Count - oldNodes.Count));
+
+            var staged = CloneSnapshot(_snapshot);
+            var stagedSubscription = staged.Subscriptions.FirstOrDefault(x => x.Id == subscription.Id)
+                ?? throw new InvalidOperationException("Подписка была удалена во время обновления.");
+            if (!string.Equals(stagedSubscription.Url, requestedUrl, StringComparison.Ordinal))
+                throw new InvalidOperationException(
+                    "Адрес подписки изменился во время загрузки. Результат старого адреса отброшен; серверы текущей подписки сохранены.");
+
+            var parsedNodes = result.Profiles
+                .Where(node => !string.IsNullOrWhiteSpace(node.RawConfig))
+                .DistinctBy(node => node.RawConfig, StringComparer.Ordinal)
+                .ToList();
+            if (parsedNodes.Count == 0)
+                throw new InvalidOperationException("Подписка не содержит распознаваемых серверов. Старые серверы сохранены.");
+
+            var oldNodes = staged.Nodes.Where(node => node.SubscriptionId == stagedSubscription.Id).ToList();
+            var oldByConfig = oldNodes
+                .GroupBy(node => node.RawConfig, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => new Queue<NodeProfile>(group), StringComparer.Ordinal);
+            var capacity = Math.Max(0, 2000 - (staged.Nodes.Count - oldNodes.Count));
             if (capacity == 0)
                 throw new InvalidOperationException("Достигнут общий лимит в 2000 серверов. Старые серверы подписки сохранены.");
-            var replacements = result.Profiles.Take(capacity).ToList();
-            var selectedOldId = _snapshot.SelectedNodeId;
+
+            var selectedOld = oldNodes.FirstOrDefault(node => node.Id == staged.SelectedNodeId);
             string? selectedReplacementId = null;
+            var replacements = parsedNodes.Take(capacity).ToList();
             foreach (var node in replacements)
             {
-                node.SubscriptionId = subscription.Id;
-                if (oldByConfig.TryGetValue(node.RawConfig.Trim(), out var queue) && queue.Count > 0)
+                node.SubscriptionId = stagedSubscription.Id;
+                if (oldByConfig.TryGetValue(node.RawConfig, out var queue) && queue.Count > 0)
                 {
                     var previous = queue.Dequeue();
                     node.Id = previous.Id;
@@ -4192,22 +5069,88 @@ public sealed partial class MainWindow : Window
                     node.LastProbeAt = previous.LastProbeAt;
                     node.LastTunnelLatencyMs = previous.LastTunnelLatencyMs;
                 }
-                if (oldNodes.Any(old => old.Id == selectedOldId && old.RawConfig.Trim() == node.RawConfig.Trim()))
+                if (selectedOld is not null && selectedOld.RawConfig == node.RawConfig)
                     selectedReplacementId = node.Id;
             }
-            foreach (var old in oldNodes) _snapshot.Nodes.Remove(old);
-            _snapshot.Nodes.AddRange(replacements);
-            subscription.NodeIds = replacements.Select(n => n.Id).ToList();
-            subscription.UpdatedAt = result.DownloadedAt;
-            subscription.Usage = ParseSubscriptionUsage(result.UserInfo);
-            subscription.WebPageUrl = ParseSubscriptionWebPageUrl(result.WebPageUrl);
-            if (oldNodes.Any(n => n.Id == selectedOldId))
-                _snapshot.SelectedNodeId = selectedReplacementId ?? replacements.FirstOrDefault()?.Id ?? _snapshot.Nodes.FirstOrDefault()?.Id;
-            foreach (var old in oldNodes.Where(x => !replacements.Any(n => n.Id == x.Id))) _probeSummaries.Remove(old.Id);
-            await SaveSnapshotAsync();
+
+            foreach (var old in oldNodes) staged.Nodes.Remove(old);
+            staged.Nodes.AddRange(replacements);
+            stagedSubscription.NodeIds = replacements.Select(node => node.Id).ToList();
+            stagedSubscription.UpdatedAt = result.DownloadedAt;
+            stagedSubscription.Usage = ParseSubscriptionUsage(result.UserInfo) ?? stagedSubscription.Usage;
+            stagedSubscription.WebPageUrl = ParseSubscriptionWebPageUrl(result.WebPageUrl) ?? stagedSubscription.WebPageUrl;
+            if (selectedOld is not null)
+                staged.SelectedNodeId = selectedReplacementId ?? replacements.FirstOrDefault()?.Id ?? staged.Nodes.FirstOrDefault()?.Id;
+
+            var removedProbeIds = oldNodes
+                .Where(old => replacements.All(node => node.Id != old.Id))
+                .Select(old => old.Id)
+                .ToArray();
+            var previousSnapshot = _snapshot;
+            _snapshot = staged;
+            if (!await SaveSnapshotAsync())
+            {
+                _snapshot = previousSnapshot;
+                throw new IOException("Обновлённые серверы не были применены, поскольку защищённое хранилище не удалось сохранить.");
+            }
+
+            foreach (var removedId in removedProbeIds) _probeSummaries.Remove(removedId);
             return replacements.Count;
         }
         finally { _subscriptionsRefreshing.Remove(subscription.Id); }
+    }
+
+    private static AppSnapshot CloneSnapshot(AppSnapshot source)
+    {
+        return new AppSnapshot
+        {
+            Nodes = source.Nodes.Select(node => new NodeProfile
+            {
+                Id = node.Id,
+                Name = node.Name,
+                Protocol = node.Protocol,
+                Host = node.Host,
+                Port = node.Port,
+                RawConfig = node.RawConfig,
+                Favorite = node.Favorite,
+                SubscriptionId = node.SubscriptionId,
+                AddedAt = node.AddedAt,
+                LastLatencyMs = node.LastLatencyMs,
+                LastProbeStatus = node.LastProbeStatus,
+                LastProbeAt = node.LastProbeAt,
+                LastTunnelLatencyMs = node.LastTunnelLatencyMs
+            }).ToList(),
+            Subscriptions = source.Subscriptions.Select(subscription => new SubscriptionProfile
+            {
+                Id = subscription.Id,
+                Name = subscription.Name,
+                Url = subscription.Url,
+                UpdatedAt = subscription.UpdatedAt,
+                NodeIds = [.. subscription.NodeIds],
+                Usage = subscription.Usage is null ? null : new SubscriptionUsage
+                {
+                    UploadBytes = subscription.Usage.UploadBytes,
+                    DownloadBytes = subscription.Usage.DownloadBytes,
+                    TotalBytes = subscription.Usage.TotalBytes,
+                    ExpiresAtEpochSeconds = subscription.Usage.ExpiresAtEpochSeconds,
+                    FetchedAt = subscription.Usage.FetchedAt
+                },
+                Pinned = subscription.Pinned,
+                HideServers = subscription.HideServers,
+                ShowOnHome = subscription.ShowOnHome,
+                Enabled = subscription.Enabled,
+                Description = subscription.Description,
+                WebPageUrl = subscription.WebPageUrl,
+                SupportUrl = subscription.SupportUrl,
+                AllowInsecureTls = subscription.AllowInsecureTls,
+                SendHwidCookie = subscription.SendHwidCookie,
+                KeepExpanded = subscription.KeepExpanded,
+                CustomRefreshIntervalMinutes = subscription.CustomRefreshIntervalMinutes,
+                AdditionalAndroidFields = subscription.AdditionalAndroidFields?.DeepClone() as System.Text.Json.Nodes.JsonObject
+            }).ToList(),
+            Settings = source.Settings.Clone(),
+            SelectedNodeId = source.SelectedNodeId
+        };
     }
 
     private async Task RunScheduledRefreshSafelyAsync()
@@ -4274,7 +5217,10 @@ public sealed partial class MainWindow : Window
                     changed = true;
                     _subscriptionRetryAfter.Remove(sub.Id);
                     if (_snapshot.Settings.NotifyOnSubscriptionUpdate)
+                    {
                         _messageLine.Text = $"Подписка обновлена: {sub.Name} · серверов: {count}.";
+                        _ = WindowsSubscriptionExpiryNotificationService.NotifySubscriptionUpdatedAsync(sub.Name, count);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -4286,7 +5232,9 @@ public sealed partial class MainWindow : Window
         finally
         {
             _scheduleCheckBusy = false;
-            if (changed) RenderCurrentPage();
+            if (changed && _snapshot.Settings.AutoPingServers)
+                await ProbeAllServersAsync(showCompletion: false, sortByPingOnCompletion: false);
+            if (changed) RefreshVisibleSnapshotData();
         }
     }
 
@@ -4370,6 +5318,8 @@ public sealed partial class MainWindow : Window
             {
                 SetBusyMessage($"Загружаем обновлённую подписку {subscription.Name}…");
                 var count = await RefreshSubscriptionDataAsync(subscription);
+                if (_snapshot.Settings.AutoPingServers)
+                    await ProbeAllServersAsync(showCompletion: false, sortByPingOnCompletion: false);
                 await ShowMessageAsync("Подписка обновлена", $"Адрес изменён. Получено серверов: {count}.");
             }
             catch (Exception ex) { await ShowMessageAsync("Адрес сохранён, но обновить подписку не удалось", ex.Message); }
@@ -4415,7 +5365,7 @@ public sealed partial class MainWindow : Window
         var node = SelectedNode();
         if (node is null) { await ShowMessageAsync("Перезапуск VPN", "Не выбран сервер для повторного подключения."); return; }
         if (_busy) return;
-        _busy = true; RenderCurrentPage();
+        _busy = true; UpdateVisibleConnectionState();
         try
         {
             if (!await EnsureNoCompetingVpnConnectionsAsync()) return;
@@ -4424,7 +5374,7 @@ public sealed partial class MainWindow : Window
             _messageLine.Text = "VPN перезапущен.";
         }
         catch (Exception ex) { await ShowMessageAsync("Не удалось перезапустить VPN", ex.Message); }
-        finally { _busy = false; RenderCurrentPage(); }
+        finally { _busy = false; UpdateVisibleConnectionState(); }
     }
 
     private async Task OpenServerManagementAsync()
@@ -4487,6 +5437,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ProbeSubscriptionAsync(SubscriptionProfile subscription)
     {
+        if (_bulkProbeRunning || _bulkRefreshRunning) return;
         if (!subscription.Enabled)
         {
             await ShowMessageAsync("Проверка подписки", "Сначала включите эту подписку.");
@@ -4494,24 +5445,48 @@ public sealed partial class MainWindow : Window
         }
         var nodes = _snapshot.Nodes.Where(n => n.SubscriptionId == subscription.Id || subscription.NodeIds.Contains(n.Id, StringComparer.Ordinal)).ToList();
         if (nodes.Count == 0) { await ShowMessageAsync("Проверка подписки", "У подписки пока нет серверов."); return; }
+
         var completed = 0;
-        foreach (var batch in nodes.Chunk(6))
+        _bulkProbeRunning = true;
+        _bulkProbeComplete = 0;
+        _bulkProbeTotal = nodes.Count;
+        UpdateServersProgressUi();
+        try
         {
-            var results = await Task.WhenAll(batch.Select(async node => (Node: node, Result: await ProbeNodeAsync(node, _snapshot.Settings))));
-            foreach (var item in results)
+            foreach (var batch in nodes.Chunk(6))
             {
-                item.Node.LastLatencyMs = item.Result.Milliseconds;
-                item.Node.LastProbeStatus = item.Result.Summary;
-                item.Node.LastProbeAt = DateTimeOffset.UtcNow;
-                _probeSummaries[item.Node.Id] = item.Result.Summary;
-                completed++;
+                foreach (var node in batch) _bulkProbeNodeIds.Add(node.Id);
+                if (_page == "servers") foreach (var node in batch) UpdateServerNodeCard(node.Id);
+
+                var results = await Task.WhenAll(batch.Select(async node => (Node: node, Result: await ProbeNodeForCurrentNetworkAsync(node, _snapshot.Settings))));
+                foreach (var item in results)
+                {
+                    item.Node.LastLatencyMs = item.Result.Milliseconds;
+                    item.Node.LastProbeStatus = item.Result.Summary;
+                    item.Node.LastProbeAt = DateTimeOffset.UtcNow;
+                    _probeSummaries[item.Node.Id] = item.Result.Summary;
+                    _bulkProbeNodeIds.Remove(item.Node.Id);
+                    completed++;
+                    if (_page == "servers") UpdateServerNodeCard(item.Node.Id);
+                }
+                _bulkProbeComplete = completed;
+                UpdateServersProgressUi();
             }
+            await SaveSnapshotAsync();
         }
-        await SaveSnapshotAsync(); RenderCurrentPage();
+        finally
+        {
+            var stillMarked = _bulkProbeNodeIds.ToArray();
+            _bulkProbeNodeIds.Clear();
+            _bulkProbeRunning = false;
+            UpdateServersProgressUi();
+            if (_page == "servers" && _snapshot.Settings.ServerSortOrder == "ping") RenderCurrentPage();
+            else if (_page == "servers") foreach (var id in stillMarked) UpdateServerNodeCard(id);
+        }
         await ShowMessageAsync("Проверка подписки завершена", $"{subscription.Name}: проверено серверов {completed}.");
     }
 
-    private async Task ProbeAllServersAsync(bool showCompletion = true)
+    private async Task ProbeAllServersAsync(bool showCompletion = true, bool sortByPingOnCompletion = true)
     {
         if (_bulkProbeRunning || _bulkRefreshRunning) return;
         var nodes = GetActiveNodes();
@@ -4520,41 +5495,52 @@ public sealed partial class MainWindow : Window
             if (showCompletion) await ShowMessageAsync("Проверка серверов", "Нет включённых серверов для проверки.");
             return;
         }
-        _bulkProbeRunning = true; _bulkProbeComplete = 0; _bulkProbeTotal = nodes.Count; RenderCurrentPage();
+        _bulkProbeRunning = true; _bulkProbeComplete = 0; _bulkProbeTotal = nodes.Count;
+        UpdateServersProgressUi();
+        if (_page != "servers") UpdateVisibleConnectionState();
         try
         {
             for (var offset = 0; offset < nodes.Count; offset += 6)
             {
                 var batch = nodes.Skip(offset).Take(6).ToList();
-                var results = await Task.WhenAll(batch.Select(async node => (Node: node, Result: await ProbeNodeAsync(node, _snapshot.Settings))));
+                foreach (var node in batch) _bulkProbeNodeIds.Add(node.Id);
+                if (_page == "servers") foreach (var node in batch) UpdateServerNodeCard(node.Id);
+
+                var results = await Task.WhenAll(batch.Select(async node => (Node: node, Result: await ProbeNodeForCurrentNetworkAsync(node, _snapshot.Settings))));
                 foreach (var item in results)
                 {
                     item.Node.LastLatencyMs = item.Result.Milliseconds;
                     item.Node.LastProbeStatus = item.Result.Summary;
                     item.Node.LastProbeAt = DateTimeOffset.UtcNow;
                     _probeSummaries[item.Node.Id] = item.Result.Summary;
+                    _bulkProbeNodeIds.Remove(item.Node.Id);
+                    if (_page == "servers") UpdateServerNodeCard(item.Node.Id);
                 }
                 _bulkProbeComplete += batch.Count;
-                if (_bulkProgressBar is not null) _bulkProgressBar.Value = _bulkProbeComplete;
-                if (_bulkProgressLabel is not null) _bulkProgressLabel.Text = $"Проверено {_bulkProbeComplete} из {_bulkProbeTotal}";
-                RenderServerListFromCurrentPageIfVisible();
+                UpdateServersProgressUi();
             }
-            _snapshot.Settings.ServerSortOrder = "ping";
+            if (sortByPingOnCompletion) _snapshot.Settings.ServerSortOrder = "ping";
             await SaveSnapshotAsync();
             if (showCompletion)
-                await ShowMessageAsync("Проверка завершена", $"Проверено серверов: {_bulkProbeComplete}. Список отсортирован по задержке.");
+                await ShowMessageAsync("Проверка завершена", sortByPingOnCompletion
+                    ? $"Проверено серверов: {_bulkProbeComplete}. Список отсортирован по задержке."
+                    : $"Проверено серверов: {_bulkProbeComplete}.");
         }
         catch (Exception ex)
         {
             if (showCompletion) await ShowMessageAsync("Массовая проверка", ex.Message);
             else _messageLine.Text = "Не удалось проверить серверы при запуске: " + ex.Message;
         }
-        finally { _bulkProbeRunning = false; RenderCurrentPage(); }
-    }
-
-    private void RenderServerListFromCurrentPageIfVisible()
-    {
-        if (_page == "servers") RenderCurrentPage();
+        finally
+        {
+            var stillMarked = _bulkProbeNodeIds.ToArray();
+            _bulkProbeNodeIds.Clear();
+            _bulkProbeRunning = false;
+            UpdateServersProgressUi();
+            if (_page == "servers" && sortByPingOnCompletion) RenderCurrentPage();
+            else if (_page == "servers") foreach (var id in stillMarked) UpdateServerNodeCard(id);
+            else UpdateVisibleConnectionState();
+        }
     }
 
     private async Task RemoveDuplicateProfilesAsync()
@@ -4631,7 +5617,7 @@ public sealed partial class MainWindow : Window
         var subs = _snapshot.Subscriptions.Where(s => s.Enabled).ToList();
         if (subs.Count == 0) { await ShowMessageAsync("Подписки", "Нет включённых подписок для обновления."); return; }
         _bulkRefreshRunning = true; _bulkRefreshComplete = 0; _bulkRefreshTotal = subs.Count;
-        RenderCurrentPage();
+        UpdateServersProgressUi();
         var success = 0; var failures = new List<string>();
         try
         {
@@ -4649,16 +5635,17 @@ public sealed partial class MainWindow : Window
                     _subscriptionRetryAfter[sub.Id] = DateTimeOffset.UtcNow.AddMinutes(30);
                 }
                 _bulkRefreshComplete++;
-                if (_bulkProgressBar is not null) _bulkProgressBar.Value = _bulkRefreshComplete;
-                if (_bulkProgressLabel is not null) _bulkProgressLabel.Text = $"Обновлено подписок: {_bulkRefreshComplete} из {_bulkRefreshTotal}";
-                if (_page == "servers") RenderCurrentPage();
+                UpdateServersProgressUi();
             }
         }
         finally
         {
             _bulkRefreshRunning = false;
-            RenderCurrentPage();
+            UpdateServersProgressUi();
+            if (success > 0) RefreshVisibleSnapshotData();
         }
+        if (success > 0 && _snapshot.Settings.AutoPingServers)
+            await ProbeAllServersAsync(showCompletion: false, sortByPingOnCompletion: false);
         await ShowMessageAsync("Обновление подписок завершено", $"Успешно: {success} из {subs.Count}." + (failures.Count == 0 ? "" : "\n" + string.Join("\n", failures.Take(5))));
     }
 
@@ -4681,7 +5668,8 @@ public sealed partial class MainWindow : Window
         try
         {
             _historySnapshot = await _history.LoadAsync();
-            if (_page == "settings" && _settingsSection == "statistics") Dispatcher.UIThread.Post(RenderCurrentPage);
+            if (_page == "settings" && _settingsSection == "statistics")
+                Dispatcher.UIThread.Post(RefreshStatisticsHistoryContent);
         }
         catch (Exception ex) { StartupLog.Write("Не удалось загрузить историю трафика", ex); }
     }
@@ -4701,7 +5689,8 @@ public sealed partial class MainWindow : Window
             await _history.StartSessionAsync(_historySessionServer, now);
             _historySnapshot = await _history.LoadAsync();
         }
-        RenderCurrentPage();
+        RefreshStatisticsHistoryContent();
+        UpdateStatisticsUi();
     }
 
     private async Task BeginHistorySessionAsync()
@@ -4714,6 +5703,8 @@ public sealed partial class MainWindow : Window
         _historySessionServer = SelectedNode()?.Name ?? "Сервер";
         try { await _history.StartSessionAsync(_historySessionServer, _historySessionStartedAt.Value); _historySnapshot = await _history.LoadAsync(); }
         catch (Exception ex) { StartupLog.Write("Не удалось начать запись VPN-сеанса", ex); }
+        RefreshStatisticsHistoryContent();
+        UpdateStatisticsUi();
     }
 
     private async Task EndHistorySessionAsync(string reason)
@@ -4736,7 +5727,11 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex) { StartupLog.Write("Не удалось завершить запись VPN-сеанса", ex); }
         _historySessionStartedAt = null;
-        if (_page == "settings" && _settingsSection == "statistics") RenderCurrentPage();
+        if (_page == "settings" && _settingsSection == "statistics")
+        {
+            RefreshStatisticsHistoryContent();
+            UpdateStatisticsUi();
+        }
     }
 
     private async Task ShowNodeActionsAsync(NodeProfile node)
@@ -4785,10 +5780,17 @@ public sealed partial class MainWindow : Window
     private async Task ConnectToNodeAsync(NodeProfile node)
     {
         if (_busy || !IsNodeAvailable(node)) return;
+        var previousSelectedId = _snapshot.SelectedNodeId;
         _snapshot.SelectedNodeId = node.Id;
         await SaveSnapshotAsync();
         _busy = true;
-        RenderCurrentPage();
+        _connectingNodeId = node.Id;
+        if (_page == "servers")
+        {
+            if (previousSelectedId is not null) UpdateServerNodeCard(previousSelectedId);
+            UpdateServerNodeCard(node.Id);
+        }
+        else UpdateVisibleConnectionState();
         try
         {
             if (!await EnsureNoCompetingVpnConnectionsAsync()) return;
@@ -4805,7 +5807,9 @@ public sealed partial class MainWindow : Window
         finally
         {
             _busy = false;
-            RenderCurrentPage();
+            _connectingNodeId = null;
+            if (_page == "servers") UpdateServerNodeCard(node.Id);
+            else UpdateVisibleConnectionState();
         }
     }
 
@@ -4823,24 +5827,27 @@ public sealed partial class MainWindow : Window
 
         using var dnsTimeout = new CancellationTokenSource(
             TimeSpan.FromMilliseconds(AutoSelectTcpTimeoutMilliseconds));
-        var dnsWatch = Stopwatch.StartNew();
         await using var temporaryWfpPermit = _engine.KillSwitchIsActive
             ? await _engine.AllowTemporaryProbeEndpointsAsync(node, settings, dnsTimeout.Token)
             : null;
+        var dnsWatch = Stopwatch.StartNew();
 
-        IPAddress[] addresses;
+        PhysicalNetworkDnsResolver.Result dnsResolution;
         try
         {
-            addresses = IPAddress.TryParse(node.Host, out var literal)
-                ? [literal]
-                : await Dns.GetHostAddressesAsync(node.Host, dnsTimeout.Token);
+            dnsResolution = await PhysicalNetworkDnsResolver.ResolveAsync(node.Host, dnsTimeout.Token);
         }
         catch (OperationCanceledException)
         {
             throw new TimeoutException($"DNS-разрешение endpoint превысило {AutoSelectTcpTimeoutMilliseconds} мс.");
         }
+        catch (SocketException ex)
+        {
+            throw new InvalidOperationException("Не удалось разрешить endpoint через физическую сеть: " + ex.Message);
+        }
         dnsWatch.Stop();
 
+        var addresses = dnsResolution.Addresses;
         var address = addresses
             .OrderByDescending(item => item.AddressFamily == AddressFamily.InterNetwork)
             .FirstOrDefault();
@@ -4853,28 +5860,73 @@ public sealed partial class MainWindow : Window
             return (
                 dnsMilliseconds,
                 false,
-                $"DNS {dnsMilliseconds} мс · UDP-профиль: TCP-проверка неприменима; работоспособность проверит VPN + HTTPS.");
+                $"DNS {dnsMilliseconds} мс · {dnsResolution.InterfaceName} · UDP-профиль: TCP-проверка неприменима; работоспособность проверит VPN + HTTPS.");
         }
 
-        using var tcpTimeout = new CancellationTokenSource(
-            TimeSpan.FromMilliseconds(AutoSelectTcpTimeoutMilliseconds));
-        using var client = new TcpClient(address.AddressFamily);
-        var tcpWatch = Stopwatch.StartNew();
-        try
-        {
-            await client.ConnectAsync(address, node.Port, tcpTimeout.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            throw new TimeoutException($"TCP-подключение к endpoint не установлено за {AutoSelectTcpTimeoutMilliseconds} мс.");
-        }
-        tcpWatch.Stop();
+        Exception? lastError = null;
+        var bindings = FindPhysicalProbeBindings(
+            address.AddressFamily,
+            preferredInterfaceId: dnsResolution.InterfaceId,
+            destination: address,
+            strictPreferredInterface: !dnsResolution.UsedSystemFallback && dnsResolution.InterfaceId is not null);
+        if (bindings.Count == 0)
+            throw new InvalidOperationException(
+                $"Не удалось определить физический интерфейс {address.AddressFamily} для прямой проверки endpoint. Проверка не будет отправлена через неизвестный маршрут.");
 
-        var tcpMilliseconds = Math.Max(1, tcpWatch.ElapsedMilliseconds);
-        return (
-            tcpMilliseconds,
-            true,
-            $"TCP connect {tcpMilliseconds} мс · DNS {dnsMilliseconds} мс · {address}");
+        foreach (var binding in bindings)
+        {
+            using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+            {
+                NoDelay = true
+            };
+            try
+            {
+                socket.Bind(new IPEndPoint(binding.LocalAddress, 0));
+                var interfaceOption = BitConverter.GetBytes(address.AddressFamily == AddressFamily.InterNetwork
+                    ? IPAddress.HostToNetworkOrder(binding.InterfaceIndex)
+                    : binding.InterfaceIndex);
+                socket.SetRawSocketOption(
+                    address.AddressFamily == AddressFamily.InterNetwork ? 0 : 41,
+                    31,
+                    interfaceOption);
+
+                using var tcpTimeout = new CancellationTokenSource(
+                    TimeSpan.FromMilliseconds(AutoSelectTcpTimeoutMilliseconds));
+                var tcpWatch = Stopwatch.StartNew();
+                await socket.ConnectAsync(new IPEndPoint(address, node.Port), tcpTimeout.Token);
+                tcpWatch.Stop();
+
+                var tcpMilliseconds = Math.Max(1, tcpWatch.ElapsedMilliseconds);
+                return (
+                    tcpMilliseconds,
+                    true,
+                    $"TCP connect {tcpMilliseconds} мс · DNS {dnsMilliseconds} мс · DNS {dnsResolution.InterfaceName} · физическая сеть {binding.InterfaceName} · {address}");
+            }
+            catch (OperationCanceledException)
+            {
+                lastError = new TimeoutException($"тайм-аут {AutoSelectTcpTimeoutMilliseconds} мс");
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException or InvalidOperationException)
+            {
+                lastError = ex;
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"TCP-подключение к endpoint не установлено через доступные физические интерфейсы: {lastError?.Message ?? "нет ответа"}");
+    }
+
+    private void SetAutoSelectCurrentNode(string? nodeId)
+    {
+        var previousId = _autoSelectCurrentNodeId;
+        if (string.Equals(previousId, nodeId, StringComparison.Ordinal)) return;
+        _autoSelectCurrentNodeId = nodeId;
+        if (_page == "servers")
+        {
+            if (previousId is not null) UpdateServerNodeCard(previousId);
+            if (nodeId is not null) UpdateServerNodeCard(nodeId);
+        }
+        UpdateVisibleConnectionState();
     }
 
     private const int AutoSelectProbeParallelism = 8;
@@ -4904,8 +5956,9 @@ public sealed partial class MainWindow : Window
         _autoSelectRunning = true;
         _autoSelectProgress = 0;
         _autoSelectTotal = candidates.Count;
+        SetAutoSelectCurrentNode(null);
         _busy = true;
-        RenderCurrentPage();
+        UpdateVisibleConnectionState();
 
         NodeProfile? selected = null;
         long selectedTunnelLatency = 0;
@@ -4933,13 +5986,11 @@ public sealed partial class MainWindow : Window
             if (compatible.Count == 0)
                 throw new InvalidOperationException("Нет активных профилей, совместимых с текущим ядром sing-box. Подробности указаны в результатах серверов.");
 
-            // Save old values only as a last-resort fallback if direct probes are filtered.
             var cachedLatencyById = compatible.ToDictionary(node => node.Id, node => node.LastLatencyMs, StringComparer.Ordinal);
 
-            // Stage 1: stop any previous tunnel, then run direct endpoint probes concurrently.
-            // WFP temporary endpoint leases preserve Kill Switch protection during the probes.
             await _engine.DisconnectAsync();
-            await Task.Delay(150);
+            await _engine.WaitForTunInterfaceGoneAsync(TimeSpan.FromSeconds(6));
+            await Task.Delay(300);
 
             _autoSelectTotal = compatible.Count;
             _autoSelectProgress = 0;
@@ -4981,11 +6032,9 @@ public sealed partial class MainWindow : Window
                 }
 
                 _autoSelectProgress += batchResults.Length;
-                RenderCurrentPage();
+                UpdateVisibleConnectionState();
             }
 
-            // Prefer freshly measured TCP connect times; DNS-only UDP candidates follow them.
-            // Cached values are used only to fill gaps or when direct probes all fail.
             var tcpRanked = endpointResults
                 .Where(result => result.TcpReachable && result.Milliseconds.HasValue)
                 .OrderBy(result => result.Milliseconds ?? long.MaxValue)
@@ -5009,14 +6058,10 @@ public sealed partial class MainWindow : Window
                 .DistinctBy(node => node.Id)
                 .ToList();
 
-            // Keep the full ranked list: eight is the batch size, not a search limit.
             _autoSelectTotal = compatible.Count + prioritized.Count;
             _autoSelectProgress = compatible.Count;
-            RenderCurrentPage();
+            UpdateVisibleConnectionState();
 
-            // Stage 2: validate every ranked candidate in groups of eight. If a group
-            // has no working VPN + HTTPS candidate, continue with the next group.
-            // When a group has several working candidates, keep the fastest HTTPS result.
             var tested = 0;
             foreach (var batch in prioritized.Chunk(AutoSelectProbeParallelism))
             {
@@ -5024,11 +6069,15 @@ public sealed partial class MainWindow : Window
 
                 foreach (var node in batch)
                 {
+                    SetAutoSelectCurrentNode(node.Id);
                     try
                     {
                         await _engine.ConnectAsync(node, probeSettings);
                         if (_engine.Status.State != TunnelState.Running)
                             throw new InvalidOperationException(_engine.Status.Message);
+
+                        EnsureTornexProcessIsRouted(probeSettings);
+                        await WaitForTornexDefaultRouteAsync(TimeSpan.FromSeconds(5));
 
                         var probe = await ProbeCurrentTunnelHttpWithFallbackAsync(
                             probeSettings,
@@ -5047,6 +6096,8 @@ public sealed partial class MainWindow : Window
                         node.LastProbeStatus = "Ошибка проверки через VPN: " + ex.Message;
                         node.LastProbeAt = DateTimeOffset.UtcNow;
                         _probeSummaries[node.Id] = node.LastProbeStatus;
+                        if (ex is VpnRouteUnavailableException)
+                            failureReason = "Автовыбор остановлен: " + ex.Message;
                     }
                     finally
                     {
@@ -5054,6 +6105,7 @@ public sealed partial class MainWindow : Window
                         {
                             if (_engine.Status.State != TunnelState.Disconnected)
                                 await _engine.DisconnectAsync();
+                            await _engine.WaitForTunInterfaceGoneAsync(TimeSpan.FromSeconds(6));
                         }
                         catch (Exception ex)
                         {
@@ -5062,15 +6114,15 @@ public sealed partial class MainWindow : Window
 
                         tested++;
                         _autoSelectProgress = compatible.Count + tested;
-                        RenderCurrentPage();
+                        UpdateVisibleConnectionState();
                     }
                 }
 
-                // Reconnect only candidates that passed HTTPS, fastest first.
-                // If restoring the user's settings fails for one candidate, try the next
-                // successful candidate from this group before moving to the next group.
+                if (failureReason is not null) break;
+
                 foreach (var candidate in batchSuccesses.OrderBy(item => item.Milliseconds))
                 {
+                    SetAutoSelectCurrentNode(candidate.Node.Id);
                     try
                     {
                         await _engine.ConnectAsync(candidate.Node, originalSettings);
@@ -5078,6 +6130,8 @@ public sealed partial class MainWindow : Window
                             throw new InvalidOperationException(
                                 "HTTPS-проверка прошла, но повторное подключение с исходными настройками не удалось: " +
                                 _engine.Status.Message);
+                        EnsureTornexProcessIsRouted(originalSettings);
+                        await WaitForTornexDefaultRouteAsync(TimeSpan.FromSeconds(5));
 
                         selected = candidate.Node;
                         selectedTunnelLatency = candidate.Milliseconds;
@@ -5096,6 +6150,7 @@ public sealed partial class MainWindow : Window
                         {
                             if (_engine.Status.State != TunnelState.Disconnected)
                                 await _engine.DisconnectAsync();
+                            await _engine.WaitForTunInterfaceGoneAsync(TimeSpan.FromSeconds(6));
                         }
                         catch (Exception disconnectError)
                         {
@@ -5108,7 +6163,7 @@ public sealed partial class MainWindow : Window
             }
 
             if (selected is null)
-                throw new InvalidOperationException(
+                throw new InvalidOperationException(failureReason ??
                     $"Не найден рабочий сервер: ни один из {prioritized.Count} приоритетных кандидатов не прошёл HTTPS-проверку и повторное подключение через собственный VPN-туннель.");
 
             await SaveSnapshotAsync();
@@ -5126,6 +6181,7 @@ public sealed partial class MainWindow : Window
                 {
                     if (_engine.Status.State != TunnelState.Disconnected)
                         await _engine.DisconnectAsync();
+                    await _engine.WaitForTunInterfaceGoneAsync(TimeSpan.FromSeconds(6));
                 }
                 catch (Exception ex) { StartupLog.Write("Не удалось остановить VPN после неудачного автовыбора", ex); }
 
@@ -5136,8 +6192,9 @@ public sealed partial class MainWindow : Window
             try { await SaveSnapshotAsync(); }
             catch (Exception ex) { StartupLog.Write("Не удалось сохранить результат автовыбора", ex); }
             _autoSelectRunning = false;
+            SetAutoSelectCurrentNode(null);
             _busy = false;
-            RenderCurrentPage();
+            UpdateVisibleConnectionState();
         }
 
         if (selected is not null)
@@ -5150,7 +6207,7 @@ public sealed partial class MainWindow : Window
     {
         var probe = settings.Clone();
         var executableName = Path.GetFileName(Environment.ProcessPath ?? "TornexVPN.exe");
-        var selectedProcesses = probe.SelectedPackages;
+        var selectedProcesses = probe.WindowsSelectedProcessNames;
         switch (RoutingPolicyCompiler.NormalizeMode(probe.RoutingMode))
         {
             case RoutingPolicyCompiler.ModeInclude:
@@ -5333,12 +6390,13 @@ public sealed partial class MainWindow : Window
                string.IsNullOrEmpty(uri.UserInfo) ? uri.ToString() : null;
     }
 
-    private async Task SaveSnapshotAsync()
+    private async Task<bool> SaveSnapshotAsync()
     {
-        if (!_snapshotLoaded) return;
+        if (!_snapshotLoaded) return false;
         try
         {
             await _store.SaveAsync(_snapshot);
+            _lastSavedSettings = _snapshot.Settings.Clone();
             var fingerprint = string.Join("|", _snapshot.Subscriptions
                 .OrderBy(x => x.Id, StringComparer.Ordinal)
                 .Select(x => $"{x.Id}:{x.Enabled}:{x.Usage?.ExpiresAtEpochSeconds ?? 0L}"));
@@ -5354,11 +6412,13 @@ public sealed partial class MainWindow : Window
                     StartupLog.Write("Не удалось обновить задачу Windows для проверки срока подписок", schedulerException);
                 }
             }
+            return true;
         }
         catch (Exception ex)
         {
             _messageLine.Text = "Не удалось сохранить данные: " + ex.Message;
             ShowToast("Не удалось сохранить данные: " + ex.Message, isError: true);
+            return false;
         }
     }
 
@@ -5554,9 +6614,29 @@ public sealed partial class MainWindow : Window
 
     private async Task EditDomainListAsync(string title, IReadOnlyCollection<string> current, Action<List<string>> apply)
     {
-        var input = await PromptAsync(title, "Один домен на строку · поддерживаются *.example.com", multiline: true, initial: string.Join(Environment.NewLine, current));
+        var input = await PromptAsync(title, "Один домен на строку (как в Android; без схемы, порта и *.)", multiline: true, initial: string.Join(Environment.NewLine, current));
         if (input is null) return;
-        var values = ParseLines(input).Take(200).ToList();
+        var values = ParseLines(input)
+            .Select(value => value.Trim().ToLowerInvariant())
+            .Where(value => value.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .Take(201)
+            .ToList();
+        if (values.Count > 200)
+        {
+            await ShowMessageAsync("Слишком много доменов", "Можно сохранить не более 200 доменов.");
+            return;
+        }
+        var invalid = values.Where(value =>
+            !System.Text.RegularExpressions.Regex.IsMatch(value, "^([a-z0-9-]+\\.)*[a-z0-9-]+$"))
+            .Take(5)
+            .ToArray();
+        if (invalid.Length > 0)
+        {
+            await ShowMessageAsync("Некорректный домен",
+                "Используйте обычные домены и поддомены без *., http://, https:// и порта. Например: example.com.\n\nНекорректные строки: " + string.Join(", ", invalid));
+            return;
+        }
         apply(values);
         await SaveSettingsAndNotify("Маршрутизация");
         RenderCurrentPage();
@@ -5633,21 +6713,130 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var activeAdapters = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up).ToList();
-            if (activeAdapters.Any(adapter => adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211))
-                return "wifi";
-            if (activeAdapters.Any(adapter =>
+            var adapters = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up &&
+                    adapter.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel))
+                .Where(HasDefaultGateway)
+                .ToList();
+            if (adapters.Count == 0) return null;
+
+            if (OperatingSystem.IsWindows())
             {
-                var type = adapter.NetworkInterfaceType.ToString();
-                return type.Equals("Wwanpp", StringComparison.OrdinalIgnoreCase) ||
-                       type.Equals("Wwanpp2", StringComparison.OrdinalIgnoreCase);
-            })) return "mobile";
+                var destination = BitConverter.ToUInt32(IPAddress.Parse("1.1.1.1").GetAddressBytes());
+                if (GetBestInterface(destination, out var bestIndex) == 0)
+                {
+                    var selected = adapters.FirstOrDefault(adapter =>
+                    {
+                        try { return adapter.GetIPProperties().GetIPv4Properties()?.Index == bestIndex; }
+                        catch (NetworkInformationException) { return false; }
+                    });
+                    if (selected is not null) return ToNetworkProfileType(selected);
+                }
+            }
+
+            var types = adapters.Select(ToNetworkProfileType).Distinct(StringComparer.Ordinal).ToList();
+            return types.Count == 1 ? types[0] : null;
         }
-        catch (NetworkInformationException) { }
-        catch (PlatformNotSupportedException) { }
-        return null;
+        catch (NetworkInformationException) { return null; }
+        catch (PlatformNotSupportedException) { return null; }
+        catch (DllNotFoundException) { return null; }
+        catch (EntryPointNotFoundException) { return null; }
     }
+
+    private static bool HasDefaultGateway(NetworkInterface adapter)
+    {
+        try
+        {
+            return adapter.GetIPProperties().GatewayAddresses.Any(item =>
+                item.Address is { } address &&
+                !IPAddress.Any.Equals(address) && !IPAddress.IPv6Any.Equals(address) &&
+                !address.Equals(IPAddress.None));
+        }
+        catch (NetworkInformationException) { return false; }
+    }
+
+    private static string? ToNetworkProfileType(NetworkInterface adapter)
+    {
+        if (adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) return "wifi";
+        var type = adapter.NetworkInterfaceType.ToString();
+        return type.Equals("Wwanpp", StringComparison.OrdinalIgnoreCase) ||
+               type.Equals("Wwanpp2", StringComparison.OrdinalIgnoreCase) ||
+               type.Equals("Wwanpp3", StringComparison.OrdinalIgnoreCase)
+            ? "mobile"
+            : null;
+    }
+
+    private static async Task WaitForTornexDefaultRouteAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (IsTornexDefaultRouteActive()) return;
+            await Task.Delay(200, cancellationToken);
+        }
+        throw new VpnRouteUnavailableException("TUN-адаптер создан, но маршрут Windows для трафика Tornex ещё не переключился на TornexVPN. HTTPS-проверка не запускалась.");
+    }
+
+    private static bool IsTornexDefaultRouteActive()
+    {
+        try
+        {
+            var tun = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(adapter =>
+                adapter.OperationalStatus == OperationalStatus.Up &&
+                adapter.Name.Equals(SingBoxConfigBuilder.TunInterfaceName, StringComparison.OrdinalIgnoreCase));
+            if (tun is null) return false;
+
+            var properties = tun.GetIPProperties();
+            var ipv4Index = properties.GetIPv4Properties()?.Index;
+            var ipv6Index = properties.GetIPv6Properties()?.Index;
+            var checkedRoutes = 0;
+            var allAvailableRoutesUseTun = true;
+
+            if (ipv4Index is > 0 && TryGetBestInterface(IPAddress.Parse("1.1.1.1"), out var bestV4))
+            {
+                checkedRoutes++;
+                allAvailableRoutesUseTun &= bestV4 == (uint)ipv4Index.Value;
+            }
+            if (ipv6Index is > 0 && TryGetBestInterface(IPAddress.Parse("2606:4700:4700::1111"), out var bestV6))
+            {
+                checkedRoutes++;
+                allAvailableRoutesUseTun &= bestV6 == (uint)ipv6Index.Value;
+            }
+
+            return checkedRoutes > 0 && allAvailableRoutesUseTun;
+        }
+        catch (NetworkInformationException) { return false; }
+        catch (PlatformNotSupportedException) { return false; }
+        catch (DllNotFoundException) { return false; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
+
+    private static bool TryGetBestInterface(IPAddress destination, out uint bestInterfaceIndex)
+    {
+        bestInterfaceIndex = 0;
+        if (destination.AddressFamily == AddressFamily.InterNetwork)
+            return GetBestInterface(BitConverter.ToUInt32(destination.GetAddressBytes()), out bestInterfaceIndex) == 0;
+        if (destination.AddressFamily != AddressFamily.InterNetworkV6) return false;
+
+        var address = Marshal.AllocHGlobal(28);
+        try
+        {
+            Marshal.WriteInt16(address, 0, 23); 
+            Marshal.WriteInt16(address, 2, 0);
+            Marshal.WriteInt32(address, 4, 0);
+            Marshal.Copy(destination.GetAddressBytes(), 0, IntPtr.Add(address, 8), 16);
+            Marshal.WriteInt32(address, 24, 0);
+            return GetBestInterfaceEx(address, out bestInterfaceIndex) == 0;
+        }
+        finally { Marshal.FreeHGlobal(address); }
+    }
+
+    [DllImport("iphlpapi.dll", SetLastError = false)]
+    private static extern uint GetBestInterface(uint destinationAddress, out uint bestInterfaceIndex);
+
+    [DllImport("iphlpapi.dll", SetLastError = false)]
+    private static extern uint GetBestInterfaceEx(IntPtr destinationAddress, out uint bestInterfaceIndex);
 
     private void UpdateDisplayAwakeRequest(bool forceRelease = false)
     {
@@ -5671,13 +6860,23 @@ public sealed partial class MainWindow : Window
             var wasRunning = _engineStatus.State == TunnelState.Running;
             var isRunning = status.State == TunnelState.Running;
             _engineStatus = status;
-            if (!isRunning) _lastTrafficSample = null;
+            if (!isRunning)
+            {
+                _lastTrafficSample = null;
+                _vpnLatencyMs = null;
+                _lastTunnelLatencySampleUtc = DateTimeOffset.MinValue;
+            }
+            else if (!wasRunning)
+            {
+                _vpnLatencyMs = null;
+                _lastTunnelLatencySampleUtc = DateTimeOffset.MinValue;
+            }
             UpdateDisplayAwakeRequest();
             if (!wasRunning && isRunning) await BeginHistorySessionAsync();
             else if (wasRunning && !isRunning) await EndHistorySessionAsync(status.Message);
             UpdateGlobalStatus();
             UpdateTrayMenu();
-            RenderCurrentPage();
+            UpdateVisibleConnectionState();
         });
     }
 

@@ -1,4 +1,4 @@
-using System.Text.Json.Nodes;
+﻿using System.Text.Json.Nodes;
 
 namespace TornexVPN.Desktop.Core;
 
@@ -30,6 +30,58 @@ public static class SettingsCodec
     private static string OneOf(string value, string fallback, params string[] allowed) =>
         allowed.Contains(value) ? value : fallback;
 
+    private static string NormalizeAndroidPackageId(string value) =>
+        System.Text.RegularExpressions.Regex.IsMatch(
+            value,
+            "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
+            ? value
+            : "";
+
+    private static string NormalizeWindowsProcessName(string value)
+    {
+        var normalized = value.Trim();
+        return normalized.Length is >= 1 and <= 255 &&
+               !normalized.StartsWith('.') &&
+               normalized.IndexOfAny(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) < 0
+            ? normalized
+            : "";
+    }
+
+    private static List<string> NormalizeWindowsProcessNames(IEnumerable<string> values) =>
+        values.Select(NormalizeWindowsProcessName)
+            .Where(value => value.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(value => value, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    private static bool IsLegacyWindowsExeName(string value)
+    {
+        if (!value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || value.Length <= 4)
+            return false;
+        return !value[..^4].Contains('.');
+    }
+
+    private static string NormalizeAndroidDomain(string value)
+    {
+        var normalized = value.Trim().ToLowerInvariant();
+        return System.Text.RegularExpressions.Regex.IsMatch(
+            normalized,
+            "^([a-z0-9-]+\\.)*[a-z0-9-]+$")
+            ? normalized
+            : "";
+    }
+
+    private static string NormalizeHttpsProbeUrl(string value)
+    {
+        var candidate = value;
+        if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps ||
+            string.IsNullOrWhiteSpace(uri.Host) ||
+            !string.IsNullOrEmpty(uri.UserInfo))
+            return "https://www.gstatic.com/generate_204";
+        return candidate.Length > 2048 ? candidate[..2048] : candidate;
+    }
+
     private static Field S(string key, Func<AppSettings, string> get, Action<AppSettings, string> set, string def, Func<string, string>? norm = null) =>
         new(key, (s, j) => j[key] = get(s), (s, j) => set(s, norm?.Invoke(Str(j, key, def)) ?? Str(j, key, def)));
     private static Field B(string key, Func<AppSettings, bool> get, Action<AppSettings, bool> set, bool def) =>
@@ -48,10 +100,32 @@ public static class SettingsCodec
             "exclude" or "исключить выбранные" => "exclude",
             _ => "all"
         }),
-        L("selectedPackages", s => s.SelectedPackages, (s, v) => s.SelectedPackages = v, 500),
-        L("directDomains", s => s.DirectDomains, (s, v) => s.DirectDomains = v, 200),
-        L("proxyDomains", s => s.ProxyDomains, (s, v) => s.ProxyDomains = v, 200),
-        L("blockedDomains", s => s.BlockedDomains, (s, v) => s.BlockedDomains = v, 200),
+        new("selectedPackages",
+            (s, j) => j["selectedPackages"] = Arr(s.SelectedPackages.Distinct().Take(500)),
+            (s, j) =>
+            {
+                var values = List(j, "selectedPackages", 500, NormalizeAndroidPackageId);
+                var isWindowsSnapshot = j.ContainsKey("windowsLastVisitedPage") ||
+                    j.ContainsKey("windowsDirectProcessNames") || j.ContainsKey("windowsProxyProcessNames") ||
+                    j.ContainsKey("windowsBlockedProcessNames") || j.ContainsKey("windowsDirectIpCidrs");
+                var hasSplitProcessField = j.ContainsKey("windowsSelectedProcessNames");
+                var migrated = !hasSplitProcessField && isWindowsSnapshot
+                    ? values.Where(IsLegacyWindowsExeName).ToList()
+                    : [];
+                s.SelectedPackages = values.Except(migrated, StringComparer.Ordinal).ToList();
+                if (migrated.Count > 0)
+                    s.WindowsSelectedProcessNames = NormalizeWindowsProcessNames(s.WindowsSelectedProcessNames.Concat(migrated));
+            }),
+        new("windowsSelectedProcessNames",
+            (s, j) => j["windowsSelectedProcessNames"] = Arr(NormalizeWindowsProcessNames(s.WindowsSelectedProcessNames)),
+            (s, j) =>
+            {
+                if (j.ContainsKey("windowsSelectedProcessNames"))
+                    s.WindowsSelectedProcessNames = NormalizeWindowsProcessNames(List(j, "windowsSelectedProcessNames", 500));
+            }),
+        L("directDomains", s => s.DirectDomains, (s, v) => s.DirectDomains = v, 200, NormalizeAndroidDomain),
+        L("proxyDomains", s => s.ProxyDomains, (s, v) => s.ProxyDomains = v, 200, NormalizeAndroidDomain),
+        L("blockedDomains", s => s.BlockedDomains, (s, v) => s.BlockedDomains = v, 200, NormalizeAndroidDomain),
         B("autoReconnect", s => s.AutoReconnect, (s, v) => s.AutoReconnect = v, true),
         B("bypassLan", s => s.BypassLan, (s, v) => s.BypassLan = v, true),
         B("windowsKillSwitchEnabled", s => s.KillSwitchEnabled, (s, v) => s.KillSwitchEnabled = v, false),
@@ -81,11 +155,22 @@ public static class SettingsCodec
                         s.WindowsPageScrollOffsets[pair.Key] = Math.Clamp(number, 0, 1_000_000);
         }),
         S("serverPingFilter", s => s.ServerPingFilter, (s, v) => s.ServerPingFilter = v, "all", v => OneOf(v.Trim().ToLowerInvariant(), "all", "fast", "medium", "slow", "untested")),
-        S("latencyTestUrl", s => s.LatencyTestUrl, (s, v) => s.LatencyTestUrl = v, "https://www.gstatic.com/generate_204"),
+        new("latencyTestUrl",
+            (s, j) => j["latencyTestUrl"] = s.LatencyTestUrl,
+            (s, j) => s.LatencyTestUrl = NormalizeHttpsProbeUrl(Str(j, "latencyTestUrl", "https://www.gstatic.com/generate_204"))),
         B("autoRefreshOnLaunch", s => s.AutoRefreshOnLaunch, (s, v) => s.AutoRefreshOnLaunch = v, false),
         I("subscriptionRefreshIntervalMinutes", s => s.SubscriptionRefreshIntervalMinutes, (s, v) => s.SubscriptionRefreshIntervalMinutes = v, 1440, 30, 43800),
         B("notifyOnSubscriptionUpdate", s => s.NotifyOnSubscriptionUpdate, (s, v) => s.NotifyOnSubscriptionUpdate = v, false),
-        S("subscriptionUserAgent", s => s.SubscriptionUserAgent, (s, v) => s.SubscriptionUserAgent = v, "TornexVPN/1.0.0 Windows"),
+        new("subscriptionUserAgent",
+            (s, j) => j["subscriptionUserAgent"] = Trim(s.SubscriptionUserAgent, 256),
+            (s, j) =>
+            {
+                var value = Str(j, "subscriptionUserAgent", "TornexVPN/1.0.0 Windows")
+                    .Replace('\r', ' ').Replace('\n', ' ').Trim();
+                s.SubscriptionUserAgent = value.Length == 0
+                    ? "TornexVPN/1.0.0 Windows"
+                    : Trim(value, 256);
+            }),
         I("subscriptionRequestTimeoutSeconds", s => s.SubscriptionTimeoutSeconds, (s, v) => s.SubscriptionTimeoutSeconds = v, 15, 5, 60),
         B("sendHwidInCookie", s => s.SendHwidInCookie, (s, v) => s.SendHwidInCookie = v, false),
         B("pingOnLaunch", s => s.PingOnLaunch, (s, v) => s.PingOnLaunch = v, false),
@@ -94,14 +179,20 @@ public static class SettingsCodec
         S("pingMethod", s => s.PingMethod, (s, v) => s.PingMethod = v, "tcp"),
         S("pingMode", s => s.PingMode, (s, v) => s.PingMode = v, "default"),
         I("pingTimeoutSeconds", s => s.PingTimeoutSeconds, (s, v) => s.PingTimeoutSeconds = v, 5, 3, 30),
-        S("pingTestUrl", s => s.PingTestUrl, (s, v) => s.PingTestUrl = v, "https://www.gstatic.com/generate_204"),
+        new("pingTestUrl",
+            (s, j) => j["pingTestUrl"] = s.PingTestUrl,
+            (s, j) => s.PingTestUrl = NormalizeHttpsProbeUrl(Str(j, "pingTestUrl", "https://www.gstatic.com/generate_204"))),
         S("pingResultSortOrder", s => s.PingResultSortOrder, (s, v) => s.PingResultSortOrder = v, "time", v => OneOf(v, "time", "time", "name")),
         S("pingDisplayMode", s => s.PingDisplayMode, (s, v) => s.PingDisplayMode = v, "numeric"),
         new("uiFontScale", (s, j) => j["uiFontScale"] = Math.Clamp(s.UiFontScale, 0.85, 1.3), (s, j) => s.UiFontScale = Math.Clamp(Dbl(j, "uiFontScale", 1.0), 0.85, 1.3)),
         B("sniffingEnabled", s => s.SniffingEnabled, (s, v) => s.SniffingEnabled = v, true),
         I("mtu", s => s.Mtu, (s, v) => s.Mtu = v, 1400, 1280, 9000),
-        S("tunIpv4Cidr", s => s.TunIpv4Cidr, (s, v) => s.TunIpv4Cidr = v, "172.19.0.1/30"),
-        S("tunIpv6Cidr", s => s.TunIpv6Cidr, (s, v) => s.TunIpv6Cidr = v, "fdfe:dcba:9876::1/126"),
+        new("tunIpv4Cidr",
+            (s, j) => j["tunIpv4Cidr"] = Trim(s.TunIpv4Cidr, 64),
+            (s, j) => { var value = Trim(Str(j, "tunIpv4Cidr", "172.19.0.1/30"), 64); s.TunIpv4Cidr = string.IsNullOrWhiteSpace(value) ? "172.19.0.1/30" : value; }),
+        new("tunIpv6Cidr",
+            (s, j) => j["tunIpv6Cidr"] = Trim(s.TunIpv6Cidr, 64),
+            (s, j) => { var value = Trim(Str(j, "tunIpv6Cidr", "fdfe:dcba:9876::1/126"), 64); s.TunIpv6Cidr = string.IsNullOrWhiteSpace(value) ? "fdfe:dcba:9876::1/126" : value; }),
         S("dnsStrategy", s => s.DnsStrategy, (s, v) => s.DnsStrategy = v, "prefer_ipv4"),
         B("preferIpv6", s => s.PreferIpv6, (s, v) => s.PreferIpv6 = v, false),
         B("multiplexEnabled", s => s.MultiplexEnabled, (s, v) => s.MultiplexEnabled = v, false),
@@ -183,6 +274,9 @@ public static class SettingsCodec
     {
         var json = settings.AdditionalAndroidSettings?.DeepClone() as JsonObject ?? new JsonObject();
         foreach (var field in Fields) field.Write(settings, json);
+
+        json["localProxyAllowLan"] = settings.LocalProxyAllowLan &&
+            settings.LocalProxyEnabled && settings.LocalProxyAuthEnabled;
         json["routeRules"] = new JsonArray(settings.RouteRules.Take(100).Select(r => (JsonNode?)new JsonObject
         {
             ["id"] = r.Id, ["name"] = r.Name,
@@ -200,6 +294,9 @@ public static class SettingsCodec
     {
         var settings = new AppSettings { AdditionalAndroidSettings = (JsonObject)json.DeepClone() };
         foreach (var field in Fields) field.Read(settings, json);
+
+        if (!settings.LocalProxyEnabled || !settings.LocalProxyAuthEnabled)
+            settings.LocalProxyAllowLan = false;
 
         if (settings.ServerSortOrder == "default" && settings.PingResultSortOrder == "name") settings.ServerSortOrder = "name";
 

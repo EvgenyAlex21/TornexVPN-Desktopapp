@@ -18,49 +18,107 @@ internal sealed class PowerButton : Control
 
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private readonly DateTime _origin = DateTime.UtcNow;
-    private DateTime _lastTick = DateTime.UtcNow;
     private Color _accent;
     private Color _target;
+    private Color _transitionFrom;
+    private DateTime _transitionStartedUtc = DateTime.UtcNow;
+    private bool _colorTransitionActive;
 
-    public bool Connected { get; }
-    public bool Starting { get; }
-    public bool Failed { get; }
-    public bool Paused { get; }
+    public bool Connected { get; private set; }
+    public bool Starting { get; private set; }
+    public bool Failed { get; private set; }
+    public bool Paused { get; private set; }
     public bool Compact { get; }
     public event Action? Clicked;
 
     public PowerButton(bool connected, bool starting, bool failed, bool compact, Color? previousAccent = null, bool paused = false)
     {
-        Connected = connected; Starting = starting; Failed = failed; Compact = compact; Paused = paused;
+        Compact = compact;
         _target = connected ? Nx.Green : starting || paused ? Nx.Amber : failed ? Nx.Red : Nx.Violet;
         _accent = previousAccent ?? _target;
+        _transitionFrom = _accent;
+        _colorTransitionActive = _accent != _target;
         var size = compact ? 184 : 244;
         Width = size; Height = size;
         HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center;
         _timer.Tick += (_, _) =>
         {
             var now = DateTime.UtcNow;
-            var dt = (now - _lastTick).TotalMilliseconds;
-            _lastTick = now;
-            if (_accent != _target)
+            if (_colorTransitionActive)
             {
-                var k = Math.Min(1.0, dt / 450.0 * 1.5);
+s                var progress = Math.Clamp((now - _transitionStartedUtc).TotalMilliseconds / 450.0, 0, 1);
+                var eased = FastOutSlowIn(progress);
                 _accent = Color.FromArgb(
-                    Lerp(_accent.A, _target.A, k), Lerp(_accent.R, _target.R, k),
-                    Lerp(_accent.G, _target.G, k), Lerp(_accent.B, _target.B, k));
+                    Lerp(_transitionFrom.A, _target.A, eased), Lerp(_transitionFrom.R, _target.R, eased),
+                    Lerp(_transitionFrom.G, _target.G, eased), Lerp(_transitionFrom.B, _target.B, eased));
+                if (progress >= 1)
+                {
+                    _accent = _target;
+                    _colorTransitionActive = false;
+                }
             }
             InvalidateVisual();
+            if (!IsLive && !_colorTransitionActive) _timer.Stop();
         };
+        UpdateState(connected, starting, failed, paused);
+    }
+
+    private bool IsLive => Connected || Starting;
+
+    /// <summary>Updates the live VPN state without replacing the control or resetting its animation phase.</summary>
+    public void UpdateState(bool connected, bool starting, bool failed, bool paused, bool enabled = true)
+    {
+        Connected = connected;
+        Starting = starting;
+        Failed = failed;
+        Paused = paused;
+        IsEnabled = enabled;
+        var nextTarget = connected ? Nx.Green : starting || paused ? Nx.Amber : failed ? Nx.Red : Nx.Violet;
+        if (nextTarget != _target)
+        {
+            _transitionFrom = _accent;
+            _transitionStartedUtc = DateTime.UtcNow;
+            _target = nextTarget;
+            _colorTransitionActive = _transitionFrom != _target;
+        }
+        if (IsLive || _colorTransitionActive)
+        {
+            _timer.Start();
+        }
+        else
+        {
+            _timer.Stop();
+        }
+        InvalidateVisual();
     }
 
     public Color CurrentAccent => _accent;
 
-    private static byte Lerp(byte a, byte b, double k) => (byte)Math.Round(a + (b - a) * k);
+    private static byte Lerp(byte a, byte b, double k) => (byte)Math.Clamp(Math.Round(a + (b - a) * k), 0, 255);
+
+    private static double FastOutSlowIn(double x)
+    {
+        if (x <= 0) return 0;
+        if (x >= 1) return 1;
+        const double x1 = 0.4, y1 = 0.0, x2 = 0.2, y2 = 1.0;
+        var low = 0.0;
+        var high = 1.0;
+        var t = x;
+        for (var i = 0; i < 10; i++)
+        {
+            var oneMinus = 1 - t;
+            var sampleX = 3 * oneMinus * oneMinus * t * x1 + 3 * oneMinus * t * t * x2 + t * t * t;
+            if (sampleX < x) low = t; else high = t;
+            t = (low + high) * 0.5;
+        }
+        var u = 1 - t;
+        return 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t;
+    }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
-        if (Connected || Starting || _accent != _target) _timer.Start();
+        if (Connected || Starting || _colorTransitionActive) _timer.Start();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
@@ -83,7 +141,7 @@ internal sealed class PowerButton : Control
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         base.OnPointerPressed(e);
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        if (!IsEnabled || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         _pointerArmed = Distance(e.GetPosition(this), Center) <= InnerRadius;
         if (_pointerArmed)
         {
@@ -95,7 +153,7 @@ internal sealed class PowerButton : Control
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         base.OnPointerReleased(e);
-        var activate = _pointerArmed && Distance(e.GetPosition(this), Center) <= InnerRadius;
+        var activate = IsEnabled && _pointerArmed && Distance(e.GetPosition(this), Center) <= InnerRadius;
         _pointerArmed = false;
         e.Pointer.Capture(null);
         if (activate) Clicked?.Invoke();

@@ -8,6 +8,32 @@ public static class WindowsSubscriptionExpiryNotificationService
 {
     private const string StateFileName = "subscription-expiry-notifications.json";
 
+    /// <summary>Shows the desktop equivalent of Android's successful subscription-refresh notification.</summary>
+    public static Task<bool> NotifySubscriptionUpdatedAsync(
+        string? subscriptionName,
+        int serverCount,
+        CancellationToken cancellationToken = default)
+    {
+        if (!OperatingSystem.IsWindows()) return Task.FromResult(false);
+        var safeName = SafeText(subscriptionName, 80);
+        var count = Math.Max(0, serverCount);
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return WindowsNotificationAreaBalloon.Show(
+                    "Подписка обновлена",
+                    $"«{safeName}»: серверов {count}.");
+            }
+            catch (Exception ex)
+            {
+                StartupLog.Write("Не удалось показать уведомление об обновлении подписки.", ex);
+                return false;
+            }
+        }, cancellationToken);
+    }
+
     public static void CheckAndNotify(
         IEnumerable<SubscriptionProfile> subscriptions,
         string dataDirectory)

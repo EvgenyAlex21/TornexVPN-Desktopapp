@@ -43,7 +43,6 @@ internal static class StartupLog
         }
         catch
         {
-            // Logging must never prevent the application from starting or closing.
         }
     }
 
@@ -110,7 +109,6 @@ internal static class StartupLog
         }
         catch
         {
-            // A retention cleanup failure must not block network or UI operations.
         }
     }
 }
